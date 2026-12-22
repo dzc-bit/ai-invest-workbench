@@ -1,10 +1,9 @@
 ﻿import { CheckCircle2, Plus, RotateCcw, Sparkles, Trash2 } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { isBuiltInStrategyPreset } from "../savedStrategies";
 import { conditionLibrary, defaultStrategy } from "../strategyDefaults";
-import type {
-  AiConditionParseResult
-} from "../aiTypes";
+import { formatLocalDate } from "../tradingCalendar";
+import type { AiConditionParseResult } from "../aiTypes";
 import type {
   BacktestSettingsConfig,
   ConditionNode,
@@ -25,15 +24,11 @@ type Props = {
   onSettingsChange: (settings: BacktestSettingsConfig) => void;
   onStrategyChange: (strategy: StrategyConfig) => void;
   disabled?: boolean;
-  conditionValidation: ConditionValidationResult | null;
-  isValidatingCondition?: boolean;
-  validationExamples: string[];
   recommendedStrategies: RecommendedStrategy[];
   savedStrategies: SavedStrategyPreset[];
   isMutatingStrategies?: boolean;
   strategySaveMessage?: string | null;
   pendingStrategySaveName?: string | null;
-  onValidateCondition: (text: string) => void;
   validateConditionText: (text: string, mode?: "entry" | "exit") => Promise<ConditionValidationResult>;
   onApplySavedStrategy: (preset: SavedStrategyPreset) => void;
   onDeleteSavedStrategy: (presetId: string) => void;
@@ -141,15 +136,6 @@ const operatorLabels = {
   score: "评分达标"
 };
 
-const defaultExamples = [
-  "收盘价站上20日均线",
-  "量比2日介于1.2到2.5",
-  "流通市值10亿到300亿",
-  "换手率2%到8%",
-  "近3日主力净流入大于300万",
-  "突破20日新高"
-];
-
 const entryTemplates = [
   "收盘价站上20日均线",
   "量比2日介于1.2到2.5",
@@ -159,15 +145,6 @@ const entryTemplates = [
   "近3日主力净流入大于300万",
   "突破20日新高",
   "MACD柱线大于0"
-];
-
-const exitExamples = [
-  "收盘价跌破3日均线",
-  "跌破20日低点",
-  "近5日涨幅小于3%",
-  "MACD死叉",
-  "资金流出",
-  "近3日主力净流出"
 ];
 
 const exitTemplates = ["收盘价跌破3日均线", "近5日涨幅小于3%", "MACD死叉", "资金流出", "近3日主力净流出", "跌破20日低点"];
@@ -243,7 +220,7 @@ function parseSymbols(value: string): string[] {
 
 function settingDateRange(coverage: DatasetCoverage[]): { min?: string; max?: string } {
   const daily = coverage.find((item) => item.dataset === "daily_bars");
-  const today = new Date().toISOString().slice(0, 10);
+  const today = formatLocalDate(new Date());
   const max = daily?.end_date && daily.end_date < today ? daily.end_date : today;
   return {
     min: daily?.start_date ?? undefined,
@@ -313,6 +290,152 @@ function formatSavedTime(value: string): string {
   }).format(date);
 }
 
+// 每种输入独立跟踪请求。改写、套用模板、重新提交都会使旧结果失效，
+// 即便编辑后又改回相同文字，也不能让先前的请求重新启用写入。
+function useConditionDraft<T>(initial: string, request: ((text: string) => Promise<T>) | undefined, failure: string) {
+  const version = useRef(0);
+  const [text, setText] = useState(initial);
+  const [pending, setPending] = useState(false);
+  const [result, setResult] = useState<T | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [message, setMessage] = useState<string | null>(null);
+
+  const invalidate = () => {
+    version.current += 1;
+    setResult(null);
+    setError(null);
+    setMessage(null);
+  };
+
+  const edit = (value: string) => {
+    invalidate();
+    setPending(false);
+    setText(value);
+  };
+
+  const run = async () => {
+    if (!request || pending) return;
+    invalidate();
+    const id = version.current;
+    setPending(true);
+    try {
+      const response = await request(text);
+      if (version.current === id) setResult(response);
+    } catch (caught) {
+      if (version.current === id) setError(caught instanceof Error ? caught.message : failure);
+    } finally {
+      if (version.current === id) setPending(false);
+    }
+  };
+
+  return { text, edit, run, pending, result, error, message, setMessage };
+}
+
+function ConditionEditor({ mode, draft, rules, onChange }: {
+  mode: "entry" | "exit";
+  draft: ReturnType<typeof useConditionDraft<ConditionValidationResult>>;
+  rules: ConditionNode[];
+  onChange: (rules: ConditionNode[]) => void;
+}) {
+  const entry = mode === "entry";
+  const label = entry ? "入场" : "离场";
+  const templates = entry ? entryTemplates : exitTemplates;
+  const { result, error } = draft;
+  const examples = result?.examples.length ? result.examples : templates;
+  const condition = result?.ok ? result.condition : null;
+  const problem = error ?? (result && !condition
+    ? result.errors[0]?.message ?? (entry ? "无法识别条件，请参考样例改写。" : "无法识别离场条件，请参考样例改写。")
+    : null);
+
+  const add = () => {
+    if (!condition) return;
+    const signature = conditionSignature(condition);
+    const duplicate = rules.find((rule) => conditionSignature(rule) === signature);
+    if (duplicate) {
+      draft.setMessage(`该${label}条件已存在，不会重复加入。`);
+      if (condition.expression && !duplicate.expression) {
+        onChange(rules.map((rule) => rule === duplicate ? { ...rule, expression: condition.expression } : rule));
+      }
+      return;
+    }
+    draft.setMessage(`已加入${label}条件。`);
+    onChange([...rules, cloneCondition(condition, rules.length)]);
+  };
+
+  return (
+    <>
+      <div className={`condition-expression-box exit-expression-box${entry ? " entry-expression-box" : ""}`}>
+        <span className="condition-example-label">样例：{examples.slice(0, entry ? 1 : 4).join("；")}</span>
+        <label>
+          新增{label}条件表达式
+          <input
+            aria-label={entry ? "新增条件表达式" : "新增离场条件表达式"}
+            value={draft.text}
+            onChange={(event) => draft.edit(event.target.value)}
+            placeholder={`例：${templates[0]}`}
+          />
+        </label>
+        <div className="inline-actions">
+          <button
+            className="secondary-button"
+            type="button"
+            aria-label={entry ? "校验条件" : "校验离场条件"}
+            onClick={draft.run}
+            disabled={draft.pending}
+          >
+            <CheckCircle2 size={16} aria-hidden="true" />
+            {draft.pending ? "校验中" : `校验${label}条件`}
+          </button>
+          <button
+            className="primary-button"
+            type="button"
+            aria-label={entry ? "添加已校验条件" : "添加离场条件"}
+            onClick={add}
+            disabled={!condition}
+          >
+            <Plus size={16} aria-hidden="true" />
+            添加{label}条件
+          </button>
+        </div>
+        <div className={`condition-validation ${condition ? "ok" : problem ? "bad" : ""}`}>
+          {condition ? (
+            <span>{entry ? "" : "离场"}可识别：{conditionMetaById[condition.condition_id]?.label ?? condition.condition_id}</span>
+          ) : (
+            <span>{problem ?? `校验通过后，点击「添加${label}条件」写入策略。`}</span>
+          )}
+        </div>
+        {draft.message ? <div className="condition-validation ok">{draft.message}</div> : null}
+      </div>
+      <div className="template-panel" aria-label={`${label}条件模板`}>
+        <div className="condition-help-copy">
+          <h4 className="condition-help-title">{label}条件模板</h4>
+          <p className="condition-help-text">{entry ? "点击可套用，改数字后再校验写入。" : "点击可套用，校验后写入卖出触发。"}</p>
+        </div>
+        <div className="condition-examples">
+          {templates.map((template) => (
+            <button
+              key={template}
+              className="template-chip template-button"
+              type="button"
+              aria-label={`套用${label}条件：${template}`}
+              onClick={() => draft.edit(template)}
+            >
+              {template}
+            </button>
+          ))}
+        </div>
+      </div>
+    </>
+  );
+}
+
+export function symbolValidationMessage(check: StockSymbolValidationResult): string {
+  if (check.ok) return `自选代码已确认：${check.valid_symbols.join("、")}`;
+  if (check.invalid_symbols.length) return `自选代码包含无效股票代码：${check.invalid_symbols.join("、")}`;
+  if (check.source === "incomplete") return "未能确认全部自选代码，请检查每个代码是否完整。";
+  return "暂时无法校验自选代码，请检查本地数据服务后重试。";
+}
+
 export function StrategyWorkbench({
   coverage,
   settings,
@@ -320,15 +443,11 @@ export function StrategyWorkbench({
   onSettingsChange,
   onStrategyChange,
   disabled = false,
-  conditionValidation,
-  isValidatingCondition = false,
-  validationExamples,
   recommendedStrategies,
   savedStrategies,
   isMutatingStrategies = false,
   strategySaveMessage = null,
   pendingStrategySaveName = null,
-  onValidateCondition,
   validateConditionText,
   onApplySavedStrategy,
   onDeleteSavedStrategy,
@@ -343,23 +462,15 @@ export function StrategyWorkbench({
   optimizeBaseUrl = null
 }: Props) {
   const dateRange = settingDateRange(coverage);
-  const examples = validationExamples.length > 0 ? validationExamples : defaultExamples;
-  const [conditionText, setConditionText] = useState(examples[0]);
-  const [exitConditionText, setExitConditionText] = useState("收盘价跌破3日均线");
-  const [exitValidation, setExitValidation] = useState<ConditionValidationResult | null>(null);
-  const [isValidatingExit, setIsValidatingExit] = useState(false);
+  const entryDraft = useConditionDraft(entryTemplates[0], (text) => validateConditionText(text, "entry"), "条件校验失败。");
+  const exitDraft = useConditionDraft(exitTemplates[0], (text) => validateConditionText(text, "exit"), "离场条件校验失败。");
+  const aiDraft = useConditionDraft("", onParseConditions, "AI 解析失败，请展开高级模式手工写入条件。");
+  const conditionParse = aiDraft.result;
   const [customSymbolsText, setCustomSymbolsText] = useState(settings.custom_symbols.join(","));
   const [settingDrafts, setSettingDrafts] = useState<Record<string, string>>({});
-  const [entryAddMessage, setEntryAddMessage] = useState<string | null>(null);
-  const [exitAddMessage, setExitAddMessage] = useState<string | null>(null);
   const [workbenchTab, setWorkbenchTab] = useState<"basics" | "ai">("basics");
   const [advancedOpen, setAdvancedOpen] = useState(false);
-  const [nlConditionText, setNlConditionText] = useState("");
-  const [isParsingConditions, setIsParsingConditions] = useState(false);
-  const [conditionParse, setConditionParse] = useState<AiConditionParseResult | null>(null);
-  const [conditionParseError, setConditionParseError] = useState<string | null>(null);
   const [conditionParseSelection, setConditionParseSelection] = useState<Record<string, boolean>>({});
-  const [conditionParseMessage, setConditionParseMessage] = useState<string | null>(null);
   const group = firstGroup(strategy);
 
   useEffect(() => {
@@ -415,70 +526,6 @@ export function StrategyWorkbench({
     });
   };
 
-  const addValidatedCondition = () => {
-    if (!conditionValidation?.ok || !conditionValidation.condition) {
-      return;
-    }
-    const nextSignature = conditionSignature(conditionValidation.condition);
-    const duplicate = group.conditions.find((condition) => conditionSignature(condition) === nextSignature);
-    if (duplicate) {
-      setEntryAddMessage("该入场条件已存在，不会重复加入。");
-      if (conditionValidation.condition.expression && !duplicate.expression) {
-        updateCondition(duplicate.id, { expression: conditionValidation.condition.expression });
-      }
-      return;
-    }
-    const next = cloneCondition(conditionValidation.condition, group.conditions.length);
-    setEntryAddMessage("已加入入场条件。");
-    updateGroup({
-      conditions: [...group.conditions, next]
-    });
-  };
-
-  const validateExitCondition = async () => {
-    setExitAddMessage(null);
-    setIsValidatingExit(true);
-    try {
-      const result = await validateConditionText(exitConditionText, "exit");
-      setExitValidation(result);
-    } catch (caught) {
-      setExitValidation({
-        ok: false,
-        normalized_text: exitConditionText.trim(),
-        condition: null,
-        errors: [{ code: "request_failed", message: caught instanceof Error ? caught.message : "离场条件校验失败。" }],
-        examples: exitExamples
-      });
-    } finally {
-      setIsValidatingExit(false);
-    }
-  };
-
-  const addValidatedExitCondition = () => {
-    if (!exitValidation?.ok || !exitValidation.condition) {
-      return;
-    }
-    const nextSignature = conditionSignature(exitValidation.condition);
-    const duplicate = strategy.exit_rules.find((condition) => conditionSignature(condition) === nextSignature);
-    if (duplicate) {
-      setExitAddMessage("该离场条件已存在，不会重复加入。");
-      if (exitValidation.condition.expression && !duplicate.expression) {
-        onStrategyChange({
-          ...strategy,
-          exit_rules: strategy.exit_rules.map((condition) =>
-            condition.id === duplicate.id ? { ...condition, expression: exitValidation.condition?.expression } : condition
-          )
-        });
-      }
-      return;
-    }
-    setExitAddMessage("已加入离场条件。");
-    onStrategyChange({
-      ...strategy,
-      exit_rules: [...strategy.exit_rules, cloneCondition(exitValidation.condition, strategy.exit_rules.length)]
-    });
-  };
-
   const removeExitCondition = (conditionId: string) => {
     onStrategyChange({
       ...strategy,
@@ -499,8 +546,8 @@ export function StrategyWorkbench({
   };
 
   const resetStrategy = () => {
-    setEntryAddMessage(null);
-    setExitAddMessage(null);
+    entryDraft.setMessage(null);
+    exitDraft.setMessage(null);
     onStrategyChange(defaultStrategy);
   };
 
@@ -512,29 +559,10 @@ export function StrategyWorkbench({
     setConditionParseSelection((current) => ({ ...current, [id]: checked }));
   };
 
-  const handleParseConditions = async () => {
-    if (!onParseConditions || !nlConditionText.trim() || isParsingConditions || disabled) {
-      return;
-    }
-    setIsParsingConditions(true);
-    setConditionParseError(null);
-    setConditionParseMessage(null);
-    try {
-      const result = await onParseConditions(nlConditionText);
-      setConditionParse(result);
-      const selection: Record<string, boolean> = {};
-      for (const node of [...result.entry, ...result.exit]) {
-        selection[node.id] = true;
-      }
-      setConditionParseSelection(selection);
-    } catch (caught) {
-      setConditionParse(null);
-      setConditionParseError(
-        caught instanceof Error ? caught.message : "AI 解析失败，请展开高级模式手工写入条件。"
-      );
-    } finally {
-      setIsParsingConditions(false);
-    }
+  const handleParseConditions = () => {
+    // 未勾选过的条件默认选中。重新解析时，不沿用上一次的勾选状态。
+    setConditionParseSelection({});
+    void aiDraft.run();
   };
 
   const confirmWriteParsedConditions = () => {
@@ -562,7 +590,7 @@ export function StrategyWorkbench({
       exitAdditions.push(cloneCondition(node, strategy.exit_rules.length + exitAdditions.length));
     }
     if (entryAdditions.length === 0 && exitAdditions.length === 0) {
-      setConditionParseMessage("所选条件已在当前策略中，未重复写入。");
+      aiDraft.setMessage("所选条件已在当前策略中，未重复写入。");
       return;
     }
     // 单次提交同时更新入场与离场，避免两次 onStrategyChange 互相基于旧值覆盖。
@@ -580,7 +608,7 @@ export function StrategyWorkbench({
           : strategy.entry_groups,
       exit_rules: exitAdditions.length > 0 ? [...strategy.exit_rules, ...exitAdditions] : strategy.exit_rules
     });
-    setConditionParseMessage(
+    aiDraft.setMessage(
       `已写入 ${entryAdditions.length} 条入场 / ${exitAdditions.length} 条离场条件，可在下方确认或展开高级模式调整。`
     );
   };
@@ -739,9 +767,9 @@ export function StrategyWorkbench({
           <textarea
             aria-label="自然语言条件"
             rows={2}
-            value={nlConditionText}
+            value={aiDraft.text}
             disabled={disabled || !aiReady}
-            onChange={(event) => setNlConditionText(event.target.value)}
+            onChange={(event) => aiDraft.edit(event.target.value)}
             placeholder="例：近5天放量上涨、主力净流入为正，破20日线卖"
           />
         </label>
@@ -750,10 +778,10 @@ export function StrategyWorkbench({
             className="primary-button"
             type="button"
             aria-label="AI 理解并写入"
-            disabled={disabled || !aiReady || !nlConditionText.trim() || isParsingConditions}
+            disabled={disabled || !aiReady || !onParseConditions || !aiDraft.text.trim() || aiDraft.pending}
             onClick={handleParseConditions}
           >
-            {isParsingConditions ? "AI 解析中…" : "AI 理解并写入"}
+            {aiDraft.pending ? "AI 解析中…" : "AI 理解并写入"}
           </button>
           <span className="muted-code">
             {aiReady
@@ -761,9 +789,9 @@ export function StrategyWorkbench({
               : "AI 未配置时不可用；可展开高级模式手工写入，不受影响。"}
           </span>
         </div>
-        {conditionParseError ? (
+        {aiDraft.error ? (
           <div className="condition-validation bad" role="alert">
-            {conditionParseError}
+            {aiDraft.error}
           </div>
         ) : null}
         {conditionParse ? (
@@ -823,7 +851,7 @@ export function StrategyWorkbench({
                 <Plus size={16} aria-hidden="true" />
                 写入策略
               </button>
-              {conditionParseMessage ? <span className="muted-code">{conditionParseMessage}</span> : null}
+              {aiDraft.message ? <span className="muted-code">{aiDraft.message}</span> : null}
             </div>
           </div>
         ) : null}
@@ -902,15 +930,7 @@ export function StrategyWorkbench({
           </div>
           {settings.stock_pool === "custom" ? (
             <div className={`condition-validation ${stockSymbolValidation?.ok ? "ok" : stockSymbolValidation ? "bad" : ""}`}>
-              {stockSymbolValidation ? (
-                stockSymbolValidation.ok ? (
-                  <span>自选代码已确认：{stockSymbolValidation.valid_symbols.join("、")}</span>
-                ) : (
-                  <span>自选代码包含无效股票代码：{stockSymbolValidation.invalid_symbols.join("、")}</span>
-                )
-              ) : (
-                <span>运行前会检查自选代码是否存在于真实 A 股股票池。</span>
-              )}
+              <span>{stockSymbolValidation ? symbolValidationMessage(stockSymbolValidation) : "运行前会检查自选代码是否存在于真实 A 股股票池。"}</span>
             </div>
           ) : null}
         </div>
@@ -1131,70 +1151,12 @@ export function StrategyWorkbench({
               <h3>入场规则</h3>
               <span className="status-pill compact">校验通过后直接写入回测买入判断</span>
             </div>
-            <div className="condition-expression-box exit-expression-box entry-expression-box">
-              <span className="condition-example-label">样例：{examples[0]}</span>
-              <label>
-                新增入场条件表达式
-                <input
-                  aria-label="新增条件表达式"
-                  value={conditionText}
-                  onChange={(event) => setConditionText(event.target.value)}
-                  placeholder="例：收盘价站上20日均线"
-                />
-              </label>
-              <div className="inline-actions">
-                <button
-                  className="secondary-button"
-                  type="button"
-                  aria-label="校验条件"
-                  onClick={() => onValidateCondition(conditionText)}
-                >
-                  <CheckCircle2 size={16} aria-hidden="true" />
-                  {isValidatingCondition ? "校验中" : "校验入场条件"}
-                </button>
-                <button
-                  className="primary-button"
-                  type="button"
-                  aria-label="添加已校验条件"
-                  onClick={addValidatedCondition}
-                  disabled={!conditionValidation?.ok || !conditionValidation.condition}
-                >
-                  <Plus size={16} aria-hidden="true" />
-                  添加入场条件
-                </button>
-              </div>
-              <div className={`condition-validation ${conditionValidation?.ok ? "ok" : conditionValidation ? "bad" : ""}`}>
-                {conditionValidation?.ok && conditionValidation.condition ? (
-                  <span>
-                    可识别：{conditionMetaById[conditionValidation.condition.condition_id]?.label ?? conditionValidation.condition.condition_id}
-                  </span>
-                ) : conditionValidation ? (
-                  <span>{conditionValidation.errors[0]?.message ?? "无法识别条件，请参考样例改写。"}</span>
-                ) : (
-                  <span>入场条件校验成功后，会直接写入策略并参与回测买入判断。</span>
-                )}
-              </div>
-              {entryAddMessage ? <div className="condition-validation ok">{entryAddMessage}</div> : null}
-            </div>
-            <div className="template-panel" aria-label="入场条件模板">
-              <div className="condition-help-copy">
-                <h4 className="condition-help-title">入场条件模板</h4>
-                <p className="condition-help-text">点击可套用，改数字后再校验写入。</p>
-              </div>
-              <div className="condition-examples">
-                {entryTemplates.map((template) => (
-                  <button
-                    key={template}
-                    className="template-chip template-button"
-                    type="button"
-                    aria-label={`套用入场条件：${template}`}
-                    onClick={() => setConditionText(template)}
-                  >
-                    {template}
-                  </button>
-                ))}
-              </div>
-            </div>
+            <ConditionEditor
+              mode="entry"
+              draft={entryDraft}
+              rules={group.conditions}
+              onChange={(conditions) => updateGroup({ conditions })}
+            />
           </div>
           <div className="condition-config-list">
             {group.conditions.map((condition) => {
@@ -1235,68 +1197,12 @@ export function StrategyWorkbench({
               <span>止盈 {settings.take_profit_pct == null ? "未启用" : `${(settings.take_profit_pct * 100).toFixed(2).replace(/\.?0+$/, "")}%`}</span>
               <span>止损 {settings.stop_loss_pct == null ? "未启用" : `${(settings.stop_loss_pct * 100).toFixed(2).replace(/\.?0+$/, "")}%`}</span>
             </div>
-            <div className="condition-expression-box exit-expression-box">
-              <span className="condition-example-label">样例：收盘价跌破3日均线；近5日涨幅小于3%；MACD死叉；资金流出</span>
-              <label>
-                新增离场条件表达式
-                <input
-                  aria-label="新增离场条件表达式"
-                  value={exitConditionText}
-                  onChange={(event) => {
-                    setExitConditionText(event.target.value);
-                    setExitValidation(null);
-                    setExitAddMessage(null);
-                  }}
-                  placeholder="例：收盘价跌破3日均线"
-                />
-              </label>
-              <div className="inline-actions">
-                <button className="secondary-button" type="button" onClick={validateExitCondition}>
-                  <CheckCircle2 size={16} aria-hidden="true" />
-                  {isValidatingExit ? "校验中" : "校验离场条件"}
-                </button>
-                <button
-                  className="primary-button"
-                  type="button"
-                  onClick={addValidatedExitCondition}
-                  disabled={!exitValidation?.ok || !exitValidation.condition}
-                >
-                  <Plus size={16} aria-hidden="true" />
-                  添加离场条件
-                </button>
-              </div>
-              <div className={`condition-validation ${exitValidation?.ok ? "ok" : exitValidation ? "bad" : ""}`}>
-                {exitValidation?.ok && exitValidation.condition ? (
-                  <span>
-                    离场可识别：{conditionMetaById[exitValidation.condition.condition_id]?.label ?? exitValidation.condition.condition_id}
-                  </span>
-                ) : exitValidation ? (
-                  <span>{exitValidation.errors[0]?.message ?? "无法识别离场条件，请参考样例改写。"}</span>
-                ) : (
-                  <span>离场条件校验成功后，会直接写入策略并参与回测卖出判断。</span>
-                )}
-              </div>
-              {exitAddMessage ? <div className="condition-validation ok">{exitAddMessage}</div> : null}
-            </div>
-            <div className="template-panel" aria-label="离场条件模板">
-              <div className="condition-help-copy">
-                <h4 className="condition-help-title">离场条件模板</h4>
-                <p className="condition-help-text">点击可套用，校验后写入卖出触发。</p>
-              </div>
-              <div className="condition-examples">
-                {exitTemplates.map((template) => (
-                  <button
-                    key={template}
-                    className="template-chip template-button"
-                    type="button"
-                    aria-label={`套用离场条件：${template}`}
-                    onClick={() => setExitConditionText(template)}
-                  >
-                    {template}
-                  </button>
-                ))}
-              </div>
-            </div>
+            <ConditionEditor
+              mode="exit"
+              draft={exitDraft}
+              rules={strategy.exit_rules}
+              onChange={(rules) => onStrategyChange({ ...strategy, exit_rules: rules })}
+            />
             <div className="condition-config-list">
               {strategy.exit_rules.map((condition) => {
                 const meta = conditionMetaById[condition.condition_id] as ConditionMeta | undefined;

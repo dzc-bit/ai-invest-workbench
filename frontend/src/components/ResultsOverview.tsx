@@ -28,7 +28,7 @@ function buildBacktestContext(result: BacktestResult): Record<string, unknown> {
   return {
     metrics: result.metrics,
     preflight_issues: result.preflight_issues,
-    trade_count: result.trades.length,
+    trade_count: result.metrics.trade_count,
     recent_trades: result.trades.slice(-5),
     latest_strategy_matches: result.latest_strategy_matches?.matches.slice(0, 5) ?? [],
     equity_curve_tail: result.equity_curve.slice(-10)
@@ -140,12 +140,14 @@ export function ResultsOverview({
   const issueCount = result?.preflight_issues.length ?? 0;
   const overfitRequest = useMemo(() => (result ? { metrics: result.metrics } : null), [result]);
   const overfit = useOverfitAssessment(aiBaseUrl, overfitRequest);
-  const chartData = normalizedEquityCurve(result);
+  const chartData = useMemo(() => normalizedEquityCurve(result), [result]);
   const chartStart = chartData[0]?.trade_date;
   const chartEnd = chartData.at(-1)?.trade_date;
-  const zeroTradeHint = result && result.metrics.trade_count === 0
-    ? "本次没有产生交易。常见原因是日期范围过短、股票池过窄、条件过严或本地字段缺失。"
-    : null;
+  const usesCapitalFlow = strategy && [
+    ...strategy.market_filters,
+    ...strategy.entry_groups.flatMap((group) => group.conditions),
+    ...strategy.exit_rules
+  ].some((rule) => rule.enabled && rule.condition_id.startsWith("capital_flow_"));
 
   return (
     <section className="surface results-surface">
@@ -201,13 +203,13 @@ export function ResultsOverview({
       ) : null}
       {progressMessage && (!result || !isRunning) ? (
         <div className="run-live-state">
-          <strong>{isRunning ? "回测正在撮合" : "回测完成"}</strong>
+          <strong>{isRunning ? "回测进行中" : "回测完成"}</strong>
           <span>{progressMessage}</span>
         </div>
       ) : null}
       {isRunning && !result && !progressMessage ? (
         <div className="run-live-state">
-          <strong>回测正在撮合</strong>
+          <strong>回测进行中</strong>
           <span>正在扫描历史交易日，首笔开仓或平仓会立即写入右侧交易明细。</span>
         </div>
       ) : null}
@@ -241,15 +243,18 @@ export function ResultsOverview({
                   ? "数据预检未发现阻断项"
                   : `发现 ${issueCount} 条数据或策略预检提示`}
             </span>
-            <span>资金校准：{result.trades.some((trade) => trade.buy_reason.some((reason) => reason.includes("inflow"))) ? "已使用资金面条件" : "未使用资金面校准"}</span>
+            {strategy && <span>{usesCapitalFlow ? "已启用资金面条件" : "未启用资金面条件"}</span>}
             <button className="secondary-button" type="button" onClick={onOpenRiskAlerts}>
               查看风险清单
             </button>
           </div>
-          {zeroTradeHint ? (
+          {result.metrics.trade_count === 0 ? (
             <div className="risk-strip no-trade-hint">
-              <strong>无交易说明</strong>
-              <span>{zeroTradeHint}</span>
+              {result.trades.length > 0 ? (
+                <span>回测结束时仍有 {result.trades.length} 笔持仓，尚无已平仓交易。</span>
+              ) : (
+                <span>本次没有产生交易。常见原因是日期范围过短、股票池过窄、条件过严或本地字段缺失。</span>
+              )}
             </div>
           ) : null}
           <MatchedStocksPanel dailyMatches={result.latest_strategy_matches} />

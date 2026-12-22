@@ -1,4 +1,4 @@
-import { render, screen, waitFor, within } from "@testing-library/react";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { expect, it, vi } from "vitest";
 import type { AiConditionParseResult } from "../aiTypes";
@@ -60,12 +60,9 @@ function renderWorkbench(overrides: Partial<Parameters<typeof StrategyWorkbench>
     strategy: defaultStrategy,
     onSettingsChange: vi.fn(),
     onStrategyChange,
-    conditionValidation: null,
-    validationExamples: [],
     recommendedStrategies: [],
     savedStrategies: [],
     strategySaveMessage: null,
-    onValidateCondition: vi.fn(),
     validateConditionText: vi.fn(),
     onApplySavedStrategy: vi.fn(),
     onDeleteSavedStrategy: vi.fn(),
@@ -122,6 +119,26 @@ it("disables the AI condition box when AI is not configured but keeps advanced m
   const user = userEvent.setup();
   await user.click(screen.getByRole("button", { name: /高级模式/ }));
   expect(screen.getByLabelText("新增条件表达式")).toBeEnabled();
+});
+
+it("only allows writing an AI parse for the current text", async () => {
+  let failOld!: (reason: Error) => void;
+  const onParseConditions = vi.fn(async () => parseResult)
+    .mockReturnValueOnce(new Promise<AiConditionParseResult>((_, reject) => { failOld = reject; }));
+  renderWorkbench({ aiReady: true, onParseConditions });
+  const user = userEvent.setup();
+  const input = screen.getByLabelText("自然语言条件");
+  const parse = screen.getByRole("button", { name: "AI 理解并写入" });
+  await user.type(input, "放量上涨");
+  await user.click(parse);
+  await user.type(input, "，跌破20日线卖出");
+  await user.click(parse);
+  await screen.findByRole("button", { name: "确认写入策略" });
+  await act(async () => failOld(new Error("旧请求失败")));
+  expect(screen.queryByText("旧请求失败")).not.toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "确认写入策略" })).toBeEnabled();
+  await user.clear(input);
+  expect(screen.queryByRole("button", { name: "确认写入策略" })).not.toBeInTheDocument();
 });
 
 it("runs the optimizer grid and renders the combination table with AI insight", async () => {
