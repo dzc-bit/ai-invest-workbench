@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   cancelSyncJob,
   ensureDataService,
@@ -14,9 +14,11 @@ import {
 } from "../api";
 import { aiInsightOneshot } from "../aiApi";
 import { isSyncRunningJob as isSyncRunning, useSyncJobPolling } from "../hooks/useSyncJobPolling";
-import type { DataSourceHealth, DiagnosticsDataGapsResponse, DiagnosticsSourcesResponse } from "../types";
 import { recentAShareTradingDateRange } from "../tradingCalendar";
-import type { DailyBarsCoverageItem, DataServiceStatus, DatasetCoverage, ServiceLogEntry, SyncJobStatus } from "../types";
+import type {
+  DailyBarsCoverageItem, DataServiceHealth, DataServiceStatus, DataSourceHealth, DatasetCoverage,
+  DiagnosticsDataGapsResponse, DiagnosticsSourcesResponse, ServiceLogEntry, SyncJobStatus
+} from "../types";
 
 type Props = {
   cacheDir: string;
@@ -96,11 +98,17 @@ function syncRunningMessage(job: SyncJobStatus): string {
 }
 
 function syncFinishedMessage(job: SyncJobStatus): string {
-  if (job.status === "cancelled") {
-    return job.mode === "capital_flow_backfill" ? "资金流补齐已停止" : "全市场下载已停止";
+  const task = job.mode === "capital_flow_backfill" ? "资金流补齐" : "全市场下载";
+  if (job.status === "cancelled") return `${task}已停止`;
+  const summary = `写入 ${job.imported_rows} 行${syncFilledText(job)}`;
+  if (job.status === "failed") {
+    const reason = job.errors.at(-1) || job.last_error;
+    return `${task}失败，${summary}${reason ? `。原因是${reason}` : ""}`;
   }
-  const filledText = syncFilledText(job);
-  return `${job.mode === "capital_flow_backfill" ? "资金流补齐完成" : "全市场下载完成"}，写入 ${job.imported_rows} 行${filledText}`;
+  if (job.status === "completed_with_errors") {
+    return `${task}部分失败，失败 ${job.failed_symbols} 只，${summary}`;
+  }
+  return `${task}完成，${summary}`;
 }
 
 function syncFilledText(job: SyncJobStatus): string {
@@ -153,7 +161,7 @@ function latestCoverageEndDate(coverage: DatasetCoverage[]): string | null {
 }
 
 function isEmptyCoverageSnapshot(coverage: DatasetCoverage[]): boolean {
-  return coverage.length > 0 && coverage.every((item) => item.symbols === 0 && item.missing_rows === 0 && !item.start_date && !item.end_date);
+  return coverage.every((item) => item.symbols === 0 && item.missing_rows === 0 && !item.start_date && !item.end_date);
 }
 
 function isPendingEmptyHealthCoverage(coverage: DatasetCoverage[], refreshing: boolean | undefined): boolean {
@@ -196,24 +204,27 @@ function sourceHealthLabel(source: DataSourceHealth): string {
   return source.source;
 }
 
-export function DataCenter({ cacheDir, coverage, onCoverageChange, onServiceReady }: Props) {
+export function DataCenter(props: Props) {
+  // 换仓时一起重置旧服务、任务、明细与待衔接的窗口。
+  return <WarehouseDataCenter key={props.cacheDir} {...props} />;
+}
+
+function WarehouseDataCenter({ cacheDir, coverage, onCoverageChange, onServiceReady }: Props) {
+  const active = useRef(false);
   const [service, setService] = useState<DataServiceStatus | null>(null);
   const [symbolsInput, setSymbolsInput] = useState("");
-  const [startDate, setStartDate] = useState(() => coverageFillDateRange(coverage).startDate);
-  const [endDate, setEndDate] = useState(() => coverageFillDateRange(coverage).endDate);
-  const [dateRangeTouched, setDateRangeTouched] = useState(false);
+  const [dateRange, setDateRange] = useState(() => ({ ...coverageFillDateRange(coverage), touched: false }));
+  const { startDate, endDate, touched: dateRangeTouched } = dateRange;
   const [importPath, setImportPath] = useState("");
   const [items, setItems] = useState<DailyBarsCoverageItem[]>([]);
   const [logs, setLogs] = useState<ServiceLogEntry[]>([]);
   const [syncJob, setSyncJob] = useState<SyncJobStatus | null>(null);
-  // 「补齐近期缺口 / 按窗口补齐」的资金流优先编排：资金流 job 启动后置位，轮询到
-  // job 结束时消费它去自动衔接全市场日线；窗口一并存进 ref——衔接用同一次补齐的
-  // 窗口，不受资金流任务运行期间改日期影响。用户点「停止任务」时两个 ref 都必须
-  // 清掉，避免停止后又自动开跑。
-  const pendingFullMarketRef = useRef(false);
+  const [cancelPending, setCancelPending] = useState(false);
+  // 资金流结束后用原窗口衔接日线。停止任务或领取窗口后清空。
   const pendingRangeRef = useRef<{ start: string; end: string } | null>(null);
   const [message, setMessage] = useState("正在连接本地数据服务");
   const [busyAction, setBusyAction] = useState<BusyAction>(null);
+  const refreshId = useRef(0);
   const [coverageRefreshToken, setCoverageRefreshToken] = useState(0);
   const [diagnostics, setDiagnostics] = useState<DiagnosticsSourcesResponse | null>(null);
   const [dataGaps, setDataGaps] = useState<DiagnosticsDataGapsResponse | null>(null);
@@ -222,10 +233,10 @@ export function DataCenter({ cacheDir, coverage, onCoverageChange, onServiceRead
   const [aiCoverageDiagnosis, setAiCoverageDiagnosis] = useState<string | null>(null);
   const [diagnosisError, setDiagnosisError] = useState<string | null>(null);
   const syncRunning = isSyncRunning(syncJob);
+  const stopping = cancelPending || syncJob?.status === "cancelling";
   const syncImportedRows = syncRunning && syncJob ? syncJob.imported_rows : 0;
   const busy = busyAction !== null || syncRunning;
   const recentSyncFailures = syncJob ? recentSyncFailureTexts(syncJob) : [];
-  const displayCoverage = coverage;
   const syncProgressNote =
     syncImportedRows > 0
       ? `已写入 ${syncImportedRows} 行${syncJob ? syncFilledText(syncJob) : ""}，等待覆盖刷新确认`
@@ -240,14 +251,6 @@ export function DataCenter({ cacheDir, coverage, onCoverageChange, onServiceRead
     [symbolsInput]
   );
 
-  const reconnectService = async () => {
-    const status = await ensureDataService(cacheDir);
-    setService(status);
-    onServiceReady?.(status);
-    await refreshServiceState(status);
-    return status;
-  };
-
   const refreshDetails = async (
     activeService: DataServiceStatus,
     selectedSymbols = symbols,
@@ -258,40 +261,38 @@ export function DataCenter({ cacheDir, coverage, onCoverageChange, onServiceRead
       setItems([]);
       return;
     }
+    const id = refreshId.current;
     const response = await loadDailyBarsCoverage(
       activeService.base_url,
       selectedSymbols,
       selectedStartDate,
       selectedEndDate
     );
-    setItems(response.items);
+    if (id === refreshId.current) setItems(response.items);
   };
 
-  const applyCoverageDateRange = (nextCoverage: DatasetCoverage[]) => {
-    const range = coverageFillDateRange(nextCoverage);
-    if (!dateRangeTouched) {
-      setStartDate(range.startDate);
-      setEndDate(range.endDate);
-      return range;
-    }
-    return { startDate, endDate };
-  };
+  const applyHealth = useCallback((health: DataServiceHealth) => {
+    if (isPendingEmptyHealthCoverage(health.coverage, health.coverage_refreshing)) return;
+    onCoverageChange(health.coverage);
+    const range = coverageFillDateRange(health.coverage);
+    setDateRange((current) => current.touched ? current : { ...range, touched: false });
+  }, [onCoverageChange]);
 
   const refreshServiceState = async (activeService: DataServiceStatus) => {
-    const [health, recentLogs] = await Promise.all([
-      loadDataServiceHealth(activeService.base_url),
-      loadDataServiceLogs(activeService.base_url)
-    ]);
-    const hasPendingEmptyCoverage = isPendingEmptyHealthCoverage(health.coverage, health.coverage_refreshing);
-    if (!hasPendingEmptyCoverage) {
-      onCoverageChange(health.coverage);
+    if (!active.current) return false;
+    // 一次刷新和它启动的后续轮询共用序号，手动刷新立即淘汰前一轮。
+    const id = ++refreshId.current;
+    void refreshLogs(activeService);
+    try {
+      const health = await loadDataServiceHealth(activeService.base_url);
+      if (id !== refreshId.current) return false;
+      applyHealth(health);
+      setCoverageRefreshToken(health.coverage_refreshing ? id : 0);
+      return true;
+    } catch (error) {
+      if (id !== refreshId.current) return false;
+      throw error;
     }
-    setLogs(recentLogs.items);
-    const range = hasPendingEmptyCoverage ? coverageFillDateRange(coverage) : applyCoverageDateRange(health.coverage);
-    if (health.coverage_refreshing) {
-      setCoverageRefreshToken((current) => current + 1);
-    }
-    return range;
   };
 
   const refreshAfterOperation = async (
@@ -300,19 +301,35 @@ export function DataCenter({ cacheDir, coverage, onCoverageChange, onServiceRead
     selectedStartDate = startDate,
     selectedEndDate = endDate
   ) => {
-    const range = await refreshServiceState(activeService);
-    if (selectedSymbols.length > 0) {
-      await refreshDetails(activeService, selectedSymbols, selectedStartDate, selectedEndDate);
-    } else {
-      setItems([]);
-    }
-    void refreshDataGaps(activeService);
-    return range;
+    if (!(await refreshServiceState(activeService))) return;
+    await refreshDetails(activeService, selectedSymbols, selectedStartDate, selectedEndDate);
+    if (active.current) void refreshDataGaps(activeService);
   };
 
   const refreshLogs = async (activeService: DataServiceStatus) => {
-    const recentLogs = await loadDataServiceLogs(activeService.base_url);
-    setLogs(recentLogs.items);
+    if (!active.current) return;
+    const id = refreshId.current;
+    try {
+      const { items } = await loadDataServiceLogs(activeService.base_url);
+      if (id === refreshId.current) setLogs(items);
+    } catch {
+      // 日志不可用时保留上一次内容，不阻塞覆盖更新或掩盖操作失败原因。
+    }
+  };
+
+  const recoverAfterFailure = async (error: unknown, fallback: string) => {
+    // 换仓后不能重连旧服务，否则桌面端可能停止当前仓库的进程。
+    if (!active.current || !service) return;
+    setMessage(error instanceof Error ? error.message : fallback);
+    const status = await ensureDataService(cacheDir).catch(() => null);
+    if (!active.current) return;
+    if (!status) {
+      void refreshLogs(service);
+      return;
+    }
+    setService(status);
+    onServiceReady?.(status);
+    await refreshServiceState(status).catch(() => undefined);
   };
 
   const refreshDiagnostics = async (activeService: DataServiceStatus) => {
@@ -375,6 +392,7 @@ export function DataCenter({ cacheDir, coverage, onCoverageChange, onServiceRead
   };
 
   useEffect(() => {
+    active.current = true;
     let cancelled = false;
     void ensureDataService(cacheDir)
       .then(async (status) => {
@@ -384,8 +402,8 @@ export function DataCenter({ cacheDir, coverage, onCoverageChange, onServiceRead
         setService(status);
         onServiceReady?.(status);
         setMessage(status.message);
-        const range = await refreshServiceState(status);
-        await refreshDetails(status, [], range.startDate, range.endDate);
+        await refreshServiceState(status);
+        if (cancelled) return;
         void refreshDiagnostics(status);
         void refreshDataGaps(status);
       })
@@ -396,6 +414,8 @@ export function DataCenter({ cacheDir, coverage, onCoverageChange, onServiceRead
       });
     return () => {
       cancelled = true;
+      active.current = false;
+      refreshId.current += 1;
     };
     // 只在挂载/换仓路径时连接：这些 helper 每次渲染都是新闭包，把它们写进依赖
     // 会让 ensureDataService 反复重跑，整面板状态被反复刷新。
@@ -411,18 +431,18 @@ export function DataCenter({ cacheDir, coverage, onCoverageChange, onServiceRead
     let timer: number | undefined;
     const pollCoverage = () => {
       timer = window.setTimeout(() => {
+        if (coverageRefreshToken !== refreshId.current) return;
         attempts += 1;
         void loadDataServiceHealth(service.base_url)
           .then((health) => {
-            if (cancelled) {
+            if (cancelled || coverageRefreshToken !== refreshId.current) {
               return;
             }
-            if (!isPendingEmptyHealthCoverage(health.coverage, health.coverage_refreshing)) {
-              onCoverageChange(health.coverage);
-              applyCoverageDateRange(health.coverage);
-            }
+            applyHealth(health);
             if (health.coverage_refreshing && attempts < COVERAGE_REFRESH_MAX_ATTEMPTS) {
               pollCoverage();
+            } else {
+              setCoverageRefreshToken(0);
             }
           })
           .catch(() => {
@@ -437,13 +457,11 @@ export function DataCenter({ cacheDir, coverage, onCoverageChange, onServiceRead
         window.clearTimeout(timer);
       }
     };
-  // applyCoverageDateRange 每次渲染都是新闭包，且它会写下面这四个日期状态：
-  // 把它加进依赖等于让轮询无限重启。这里列出的 state 就是它读到的输入集合。
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [service, coverageRefreshToken, onCoverageChange, dateRangeTouched, startDate, endDate]);
+  }, [service, coverageRefreshToken, applyHealth]);
 
   useSyncJobPolling({
-    baseUrl: service?.base_url ?? null,
+    // 停止请求与轮询不能同时更新进度，收到 cancelling 后恢复轮询。
+    baseUrl: cancelPending ? null : service?.base_url,
     job: syncJob,
     onSnapshot: (job) => {
       setSyncJob(job);
@@ -453,17 +471,15 @@ export function DataCenter({ cacheDir, coverage, onCoverageChange, onServiceRead
       if (!service) {
         return;
       }
-      // 先同步领取衔接标记再 await：防止区间回调重入时重复启动全市场任务。
-      const shouldChainFullMarket = pendingFullMarketRef.current && job.status !== "cancelled";
-      pendingFullMarketRef.current = false;
-      const chainRange = pendingRangeRef.current;
+      const chainRange = job.status === "cancelled" ? null : pendingRangeRef.current;
       pendingRangeRef.current = null;
+      // 终态会解除 syncRunning，刷新期间仍要阻止第二次启动。
+      if (chainRange) setBusyAction("fetch");
       try {
         await refreshAfterOperation(service);
       } finally {
-        if (shouldChainFullMarket) {
-          // 衔接 message 只在 startFullMarketSync 返回前可见，随后被新 job 进度覆盖。
-          await runFullMarketSync("fetch", "资金流补齐结束，继续补全全市场缺失数据", chainRange?.start, chainRange?.end);
+        if (chainRange) {
+          await runFullMarketSync("fetch", "资金流补齐结束，继续补全全市场缺失数据", chainRange.start, chainRange.end);
         }
       }
     },
@@ -520,6 +536,7 @@ export function DataCenter({ cacheDir, coverage, onCoverageChange, onServiceRead
     setMessage("正在补全缺失数据");
     try {
       const result = await fetchDailyBars(service.base_url, symbols, rangeStart, rangeEnd);
+      if (!active.current) return;
       setMessage(operationMessage(result));
       onCoverageChange(result.coverage);
       const nextRange = coverageFillDateRange(result.coverage);
@@ -527,48 +544,35 @@ export function DataCenter({ cacheDir, coverage, onCoverageChange, onServiceRead
       const detailRange = rangeTouched
         ? { startDate: rangeStart, endDate: fetchedEndDate && fetchedEndDate > rangeEnd ? fetchedEndDate : rangeEnd }
         : nextRange;
-      if (!rangeTouched) {
-        setStartDate(nextRange.startDate);
-        setEndDate(nextRange.endDate);
-      } else if (fetchedEndDate && fetchedEndDate > rangeEnd) {
-        setEndDate(fetchedEndDate);
-      }
+      setDateRange((current) => current === dateRange ? { ...detailRange, touched: rangeTouched } : current);
       await refreshAfterOperation(service, symbols, detailRange.startDate, detailRange.endDate);
     } catch (error) {
-      setMessage(error instanceof Error ? error.message : "补全缺失数据失败");
-      let activeService = service;
-      try {
-        activeService = await reconnectService();
-      } catch {
-        // Keep the original operation error visible if reconnect also fails.
-      }
-      await refreshLogs(activeService);
+      await recoverAfterFailure(error, "补全缺失数据失败");
     } finally {
       setBusyAction(null);
     }
   };
 
   // 全市场路径：资金流补齐速度快，先跑资金流，结束后自动衔接全市场日线。
-  // 三种出口：①资金流返回 running job → 置位 pendingFullMarketRef，交给 syncJob 轮询结束时衔接；
+  // 三种出口：①资金流返回 running job → 保存窗口，交给 syncJob 轮询结束时衔接；
   // ②资金流无缺口立即返回（无 job）→ 直接启动日线；③资金流失败 → 不阻断，照样启动日线。
-  // 取消语义：handleCancelSyncJob 清掉 pending 标记与窗口，衔接不会在停止后触发。
+  // 取消语义：handleCancelSyncJob 清空待衔接窗口，停止后不再启动日线。
   const runCapitalFlowFirstFullMarket = async (rangeStart: string, rangeEnd: string, action: BusyAction = "fetch") => {
     if (!service) {
       return;
     }
-    pendingFullMarketRef.current = false;
     pendingRangeRef.current = null;
     setBusyAction(action);
     setMessage("正在优先补齐资金流");
     let startMessage = "正在补全全市场缺失数据";
     try {
       const result = await fetchCapitalFlow(service.base_url, symbols, rangeStart, rangeEnd);
-      onCoverageChange(result.coverage);
+      if (!active.current) return;
+      // 空代码启动的是后台任务，响应仅含启动前的缓存，不能覆盖更新的 /health。
       if (result.job && isSyncRunning(result.job)) {
         // 资金流 job 在跑：交给现有轮询，job 结束时自动衔接日线（见 syncJob effect）。
         // 释放 busyAction（syncRunning 仍让 busy=true 保持按钮禁用）——否则用户取消
         // 后 busyAction 卡在当前动作，按钮永远无法恢复。
-        pendingFullMarketRef.current = true;
         pendingRangeRef.current = { start: rangeStart, end: rangeEnd };
         setSyncJob(result.job);
         setMessage(syncRunningMessage(result.job));
@@ -589,11 +593,12 @@ export function DataCenter({ cacheDir, coverage, onCoverageChange, onServiceRead
       return;
     }
     setBusyAction("capital-flow");
-    setMessage("\u6b63\u5728\u8865\u9f50\u8d44\u91d1\u6d41");
+    setMessage("正在补齐资金流");
     try {
       const result = await fetchCapitalFlow(service.base_url, symbols, startDate, endDate);
+      if (!active.current) return;
       setMessage(operationMessage(result));
-      onCoverageChange(result.coverage);
+      if (symbols.length > 0) onCoverageChange(result.coverage);
       if (result.job) {
         setSyncJob(result.job);
         setMessage(isSyncRunning(result.job) ? syncRunningMessage(result.job) : syncFinishedMessage(result.job));
@@ -603,64 +608,27 @@ export function DataCenter({ cacheDir, coverage, onCoverageChange, onServiceRead
       }
       await refreshAfterOperation(service, symbols, startDate, endDate);
     } catch (error) {
-      setMessage(error instanceof Error ? error.message : "\u8865\u9f50\u8d44\u91d1\u6d41\u5931\u8d25");
-      let activeService = service;
-      try {
-        activeService = await reconnectService();
-      } catch {
-        // Keep the original operation error visible if reconnect also fails.
-      }
-      await refreshLogs(activeService);
+      await recoverAfterFailure(error, "补齐资金流失败");
     } finally {
       setBusyAction(null);
     }
   };
 
-  const handleImportSample = async () => {
-    if (!service) {
-      return;
-    }
-    setBusyAction("sample");
-    setMessage("正在导入示例数据");
+  const handleImport = async (source: "sample" | "file") => {
+    if (!service || (source === "file" && !importPath.trim())) return;
+    const label = source === "sample" ? "示例数据" : "本地文件";
+    setBusyAction(source);
+    setMessage(`正在导入${label}`);
     try {
-      const result = await importDailyBars(service.base_url, "sample");
+      const result = source === "sample"
+        ? await importDailyBars(service.base_url, source)
+        : await importDailyBars(service.base_url, source, importPath.trim());
+      if (!active.current) return;
       setMessage(operationMessage(result));
       onCoverageChange(result.coverage);
       await refreshAfterOperation(service);
     } catch (error) {
-      setMessage(error instanceof Error ? error.message : "导入示例数据失败");
-      let activeService = service;
-      try {
-        activeService = await reconnectService();
-      } catch {
-        // Keep the original operation error visible if reconnect also fails.
-      }
-      await refreshLogs(activeService);
-    } finally {
-      setBusyAction(null);
-    }
-  };
-
-  const handleImportFile = async () => {
-    if (!service || !importPath.trim()) {
-      return;
-    }
-    setBusyAction("file");
-    setMessage("正在导入本地文件");
-    try {
-      const result = await importDailyBars(service.base_url, "file", importPath.trim());
-      setMessage(operationMessage(result));
-      onCoverageChange(result.coverage);
-      await refreshAfterOperation(service);
-    } catch (error) {
-      setMessage(error instanceof Error ? error.message : "导入本地文件失败");
-      let activeService = service;
-      try {
-        activeService = await reconnectService();
-      } catch {
-        // Keep the original operation error visible if reconnect also fails.
-      }
-      await refreshLogs(activeService);
+      await recoverAfterFailure(error, `导入${label}失败`);
     } finally {
       setBusyAction(null);
     }
@@ -675,14 +643,12 @@ export function DataCenter({ cacheDir, coverage, onCoverageChange, onServiceRead
 
   const resetToRecentWindow = () => {
     const range = coverageFillDateRange(coverage);
-    setStartDate(range.startDate);
-    setEndDate(range.endDate);
-    setDateRangeTouched(false);
+    setDateRange({ ...range, touched: false });
     return range;
   };
 
   const runFullMarketSync = async (action: "fetch" | "sync", startMessage?: string, rangeStart?: string, rangeEnd?: string) => {
-    if (!service) {
+    if (!service || !active.current) {
       return;
     }
     const windowStart = rangeStart ?? startDate;
@@ -692,7 +658,7 @@ export function DataCenter({ cacheDir, coverage, onCoverageChange, onServiceRead
     try {
       const result = await startFullMarketSync(service.base_url, windowStart, windowEnd);
       setSyncJob(result.job);
-      if (result.job.status === "running") {
+      if (isSyncRunning(result.job)) {
         setMessage(`${reusedPrefix(result.job)}${syncRunningMessage(result.job)}`);
       } else {
         setMessage(syncFinishedMessage(result.job));
@@ -700,7 +666,7 @@ export function DataCenter({ cacheDir, coverage, onCoverageChange, onServiceRead
       }
     } catch (error) {
       setMessage(error instanceof Error ? error.message : "全市场下载失败");
-      await refreshLogs(service);
+      void refreshLogs(service);
     } finally {
       setBusyAction(null);
     }
@@ -711,8 +677,8 @@ export function DataCenter({ cacheDir, coverage, onCoverageChange, onServiceRead
       return;
     }
     // 用户主动停止：撤销「资金流结束后自动衔接日线」的意图，衔接不得再触发。
-    pendingFullMarketRef.current = false;
     pendingRangeRef.current = null;
+    setCancelPending(true);
     setMessage("正在停止任务，已导入的数据会保留");
     try {
       const result = await cancelSyncJob(service.base_url, syncJob.job_id);
@@ -723,7 +689,9 @@ export function DataCenter({ cacheDir, coverage, onCoverageChange, onServiceRead
       }
     } catch (error) {
       setMessage(error instanceof Error ? error.message : "停止任务失败");
-      await refreshLogs(service);
+      void refreshLogs(service);
+    } finally {
+      setCancelPending(false);
     }
   };
 
@@ -758,10 +726,7 @@ export function DataCenter({ cacheDir, coverage, onCoverageChange, onServiceRead
             <input
               type="date"
               value={startDate}
-              onChange={(event) => {
-                setDateRangeTouched(true);
-                setStartDate(event.target.value);
-              }}
+              onChange={(event) => setDateRange({ ...dateRange, startDate: event.target.value, touched: true })}
             />
           </label>
           <label>
@@ -769,10 +734,7 @@ export function DataCenter({ cacheDir, coverage, onCoverageChange, onServiceRead
             <input
               type="date"
               value={endDate}
-              onChange={(event) => {
-                setDateRangeTouched(true);
-                setEndDate(event.target.value);
-              }}
+              onChange={(event) => setDateRange({ ...dateRange, endDate: event.target.value, touched: true })}
             />
           </label>
         </div>
@@ -849,8 +811,8 @@ export function DataCenter({ cacheDir, coverage, onCoverageChange, onServiceRead
             ) : null}
             <progress value={syncJob.processed_symbols ?? syncJob.completed_symbols + syncJob.failed_symbols} max={syncJob.total_symbols || 1} />
             {isSyncRunning(syncJob) ? (
-              <button className="secondary-button" type="button" onClick={handleCancelSyncJob} disabled={syncJob.status === "cancelling"}>
-                {syncJob.status === "cancelling" ? "正在停止" : "停止任务"}
+              <button className="secondary-button" type="button" onClick={handleCancelSyncJob} disabled={stopping}>
+                {stopping ? "正在停止" : "停止任务"}
               </button>
             ) : null}
           </div>
@@ -872,22 +834,22 @@ export function DataCenter({ cacheDir, coverage, onCoverageChange, onServiceRead
               <input
                 value={importPath}
                 onChange={(event) => setImportPath(event.target.value)}
-                placeholder="C:\\data\\daily.csv"
+                placeholder="请输入 CSV 文件的完整路径"
               />
             </label>
           </div>
           <div className="service-actions">
-            <button className="secondary-button" type="button" onClick={handleImportSample} disabled={!service || busy}>
+            <button className="secondary-button" type="button" onClick={() => handleImport("sample")} disabled={!service || busy}>
               {busyAction === "sample" ? "正在导入示例数据" : "导入示例数据"}
             </button>
-            <button className="secondary-button" type="button" onClick={handleImportFile} disabled={!service || busy || !importPath.trim()}>
+            <button className="secondary-button" type="button" onClick={() => handleImport("file")} disabled={!service || busy || !importPath.trim()}>
               {busyAction === "file" ? "正在导入本地文件" : "导入本地文件"}
             </button>
           </div>
         </details>
       </div>
 
-      {displayCoverage.length === 0 ? (
+      {coverage.length === 0 ? (
         <div className="empty-state">
           <strong>等待数据覆盖信息</strong>
           <span>如果本地缓存为空，先用「下载日线历史」按窗口建立全市场数据；之后每天用「补齐近期缺口」只补最近的缺口。</span>
@@ -905,7 +867,7 @@ export function DataCenter({ cacheDir, coverage, onCoverageChange, onServiceRead
               </tr>
             </thead>
             <tbody>
-              {displayCoverage.map((item) => {
+              {coverage.map((item) => {
                 const meta = datasetLabels[item.dataset] ?? { label: "扩展数据", source: "本地缓存" };
                 return (
                   <tr key={item.dataset}>

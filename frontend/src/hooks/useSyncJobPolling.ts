@@ -40,29 +40,26 @@ export function useSyncJobPolling(options: Options): void {
       return;
     }
     let cancelled = false;
-    const timer = window.setInterval(() => {
-      void loadSyncJob(baseUrl, jobId)
-        .then(async (result) => {
-          if (cancelled) {
-            return;
-          }
-          callbacksRef.current.onSnapshot(result.job);
-          if (!isSyncRunningJob(result.job)) {
-            // 先到终态的那一轮负责收流：调用方 setState 之前也不能有第二次轮询，
-            // 否则 onSettled 会重复触发（衔接全市场补齐会被起两遍）。
-            window.clearInterval(timer);
-            await callbacksRef.current.onSettled?.(result.job);
-          }
-        })
-        .catch((error: Error) => {
-          if (!cancelled) {
-            callbacksRef.current.onFailure(error);
-          }
-        });
-    }, pollMs);
+    const poll = async () => {
+      let settled = false;
+      try {
+        const { job } = await loadSyncJob(baseUrl, jobId);
+        if (cancelled) return;
+        // 终态先锁定：衔接任务失败也不能重新轮询并重复启动它。
+        settled = !isSyncRunningJob(job);
+        callbacksRef.current.onSnapshot(job);
+        if (settled) await callbacksRef.current.onSettled?.(job);
+      } catch (error) {
+        if (!cancelled) {
+          callbacksRef.current.onFailure(error instanceof Error ? error : new Error(String(error)));
+        }
+      }
+      if (!cancelled && !settled) timer = window.setTimeout(poll, pollMs);
+    };
+    let timer = window.setTimeout(poll, pollMs);
     return () => {
       cancelled = true;
-      window.clearInterval(timer);
+      window.clearTimeout(timer);
     };
   }, [baseUrl, jobId, running, pollMs]);
 }

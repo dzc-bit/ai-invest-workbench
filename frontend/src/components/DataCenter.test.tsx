@@ -33,6 +33,29 @@ const staleRecentCoverage = [
   { dataset: "capital_flow", symbols: 4900, start_date: "2015-01-05", end_date: "2026-05-26", missing_rows: 0, suspension_rows: 0 }
 ];
 
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((done) => { resolve = done; });
+  return { promise, resolve };
+}
+
+const flowJob = {
+  job_id: "flow-chain",
+  mode: "capital_flow_backfill",
+  status: "running",
+  total_symbols: 3,
+  completed_symbols: 1,
+  failed_symbols: 0,
+  processed_symbols: 1,
+  skipped_symbols: 0,
+  imported_rows: 4,
+  returned_rows: 6,
+  current_symbol: "000002",
+  start_date: "2026-06-01",
+  end_date: "2026-06-05",
+  errors: []
+};
+
 describe("DataCenter", () => {
   const setupUser = () => userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
 
@@ -120,6 +143,53 @@ describe("DataCenter", () => {
     expect(apiMocks.loadDataServiceHealth).toHaveBeenCalledWith("http://127.0.0.1:9011");
     expect(onCoverageChange).toHaveBeenCalledWith(coverage);
     expect(apiMocks.loadDailyBarsCoverage).not.toHaveBeenCalled();
+  });
+
+  it("does not let a late startup snapshot replace manual coverage, details or dates", async () => {
+    const user = setupUser();
+    const startup = deferred<{ coverage: typeof staleRecentCoverage }>();
+    apiMocks.loadDataServiceHealth.mockReturnValueOnce(startup.promise);
+    const onCoverageChange = vi.fn();
+    render(<DataCenter cacheDir=".astock-cache" coverage={[]} onCoverageChange={onCoverageChange} />);
+    await screen.findByText(/http:\/\/127\.0\.0\.1:9011/);
+    await user.type(screen.getByLabelText("股票代码"), "600519");
+    await user.clear(screen.getByLabelText("开始日期"));
+    await user.type(screen.getByLabelText("开始日期"), "2026-05-15");
+    await user.click(screen.getByRole("button", { name: "刷新覆盖范围" }));
+    await screen.findByText("覆盖范围已刷新");
+    await act(async () => startup.resolve({ coverage: staleRecentCoverage }));
+    expect(onCoverageChange).toHaveBeenLastCalledWith(coverage);
+    expect(screen.getByText("600519")).toBeInTheDocument();
+    expect(screen.getByLabelText("开始日期")).toHaveValue("2026-05-15");
+  });
+
+  it("preserves dates edited while the initial coverage request is pending", async () => {
+    const startup = deferred<{ coverage: typeof staleRecentCoverage }>();
+    apiMocks.loadDataServiceHealth.mockReturnValueOnce(startup.promise);
+    render(<DataCenter cacheDir=".astock-cache" coverage={[]} onCoverageChange={vi.fn()} />);
+    await screen.findByText(/http:\/\/127\.0\.0\.1:9011/);
+    const user = setupUser();
+    await user.clear(screen.getByLabelText("开始日期"));
+    await user.type(screen.getByLabelText("开始日期"), "2026-05-15");
+    expect(screen.getByLabelText("开始日期")).toHaveValue("2026-05-15");
+    await act(async () => startup.resolve({ coverage: staleRecentCoverage }));
+    expect(screen.getByLabelText("开始日期")).toHaveValue("2026-05-15");
+  });
+
+  it("discards a late background health poll after a manual refresh finishes", async () => {
+    const poll = deferred<{ coverage: typeof staleRecentCoverage }>();
+    apiMocks.loadDataServiceHealth
+      .mockResolvedValueOnce({ coverage, coverage_refreshing: true })
+      .mockReturnValueOnce(poll.promise);
+    const onCoverageChange = vi.fn();
+    render(<DataCenter cacheDir=".astock-cache" coverage={[]} onCoverageChange={onCoverageChange} />);
+    await screen.findByText(/http:\/\/127\.0\.0\.1:9011/);
+    await act(async () => { await vi.advanceTimersByTimeAsync(1300); });
+    expect(apiMocks.loadDataServiceHealth).toHaveBeenCalledTimes(2);
+    await setupUser().click(screen.getByRole("button", { name: "刷新覆盖范围" }));
+    await screen.findByText("覆盖范围已刷新");
+    await act(async () => poll.resolve({ coverage: staleRecentCoverage }));
+    expect(onCoverageChange).toHaveBeenLastCalledWith(coverage);
   });
 
   it("shows string errors returned by the desktop service command", async () => {
@@ -409,7 +479,37 @@ describe("DataCenter", () => {
     await waitFor(() => expect(apiMocks.ensureDataService).toHaveBeenCalledTimes(2));
     await waitFor(() => expect(apiMocks.loadDataServiceHealth).toHaveBeenLastCalledWith("http://127.0.0.1:9012"));
     await waitFor(() => expect(apiMocks.loadDataServiceLogs).toHaveBeenLastCalledWith("http://127.0.0.1:9012"));
+    expect(apiMocks.loadDataServiceLogs).toHaveBeenCalledTimes(2);
     expect(screen.getByRole("status", { name: "数据中心状态" })).toHaveTextContent("本地数据服务请求超时");
+  });
+
+  it("uses health coverage even if logs are unavailable and imports a trimmed file path", async () => {
+    const user = setupUser();
+    const onCoverageChange = vi.fn();
+    apiMocks.loadDataServiceLogs.mockRejectedValueOnce(new Error("日志暂不可用"));
+    render(<DataCenter cacheDir=".astock-cache" coverage={[]} onCoverageChange={onCoverageChange} />);
+    await screen.findByText(/http:\/\/127\.0\.0\.1:9011/);
+    expect(onCoverageChange).toHaveBeenCalledWith(coverage);
+    await user.type(screen.getByLabelText("导入文件路径"), "  /tmp/样例 行情.csv  ");
+    await user.click(screen.getByRole("button", { name: "导入本地文件" }));
+    expect(apiMocks.importDailyBars).toHaveBeenCalledWith("http://127.0.0.1:9011", "file", "/tmp/样例 行情.csv");
+    expect(onCoverageChange).toHaveBeenCalledTimes(3);
+  });
+
+  it("does not reconnect a previous warehouse when an import fails after switching", async () => {
+    const user = setupUser();
+    let fail!: (error: Error) => void;
+    apiMocks.importDailyBars.mockReturnValueOnce(new Promise((_, reject) => { fail = reject; }));
+    const props = { coverage, onCoverageChange: vi.fn() };
+    const { rerender } = render(<DataCenter cacheDir="A" {...props} />);
+    await screen.findByText(/http:\/\/127\.0\.0\.1:9011/);
+    await user.click(screen.getByRole("button", { name: "导入示例数据" }));
+    expect(apiMocks.importDailyBars).toHaveBeenCalledWith("http://127.0.0.1:9011", "sample");
+    rerender(<DataCenter cacheDir="B" {...props} />);
+    await screen.findByText(/http:\/\/127\.0\.0\.1:9011/);
+    await act(async () => fail(new Error("旧仓库连接中断")));
+    expect(apiMocks.ensureDataService.mock.calls).toEqual([["A"], ["B"]]);
+    expect(apiMocks.loadDataServiceLogs).toHaveBeenCalledTimes(2);
   });
 
   it("fetches missing daily bars through the service and refreshes parent coverage", async () => {
@@ -491,6 +591,42 @@ describe("DataCenter", () => {
     expect(within(rows[1]).getByText("100")).toBeInTheDocument();
     expect(screen.queryByText("75")).not.toBeInTheDocument();
     expect(screen.getByText("已写入 25 行，补齐日线 3 行，补齐市值 5 行，等待覆盖刷新确认")).toBeInTheDocument();
+  });
+
+  it.each(["按窗口补齐", "只补资金流"])("keeps the newer coverage when %s returns a cached snapshot", async (name) => {
+    const request = deferred<{ job: typeof flowJob; coverage: typeof coverage; logs: [] }>();
+    apiMocks.loadDataServiceHealth
+      .mockResolvedValueOnce({ coverage: staleRecentCoverage, coverage_refreshing: true })
+      .mockResolvedValueOnce({ coverage });
+    apiMocks.fetchCapitalFlow.mockReturnValueOnce(request.promise);
+    const onCoverageChange = vi.fn();
+    render(<DataCenter cacheDir=".astock-cache" coverage={[]} onCoverageChange={onCoverageChange} />);
+    await screen.findByText(/http:\/\/127\.0\.0\.1:9011/);
+    await setupUser().click(screen.getByRole("button", { name }));
+    await act(() => vi.advanceTimersByTimeAsync(1300));
+    expect(onCoverageChange).toHaveBeenLastCalledWith(coverage);
+    await act(async () => request.resolve({ job: flowJob, coverage: staleRecentCoverage, logs: [] }));
+    expect(onCoverageChange).toHaveBeenLastCalledWith(coverage);
+    expect(apiMocks.loadDataServiceHealth).toHaveBeenCalledTimes(2);
+    expect(screen.getByRole("button", { name: "停止任务" })).toBeEnabled();
+  });
+
+  it.each([
+    ["failed", "资金流补齐失败", "数据源不可用"],
+    ["completed_with_errors", "资金流补齐部分失败", "失败 1"]
+  ])("reports the actual terminal outcome for %s", async (status, outcome, detail) => {
+    apiMocks.fetchCapitalFlow.mockResolvedValueOnce({ coverage, logs: [], job: flowJob });
+    apiMocks.loadSyncJob.mockResolvedValueOnce({
+      job: { ...flowJob, status, failed_symbols: 1, errors: ["数据源不可用"] }
+    });
+    render(<DataCenter cacheDir=".astock-cache" coverage={coverage} onCoverageChange={vi.fn()} />);
+    await screen.findByText(/http:\/\/127\.0\.0\.1:9011/);
+    await setupUser().click(screen.getByRole("button", { name: "只补资金流" }));
+    await act(() => vi.advanceTimersByTimeAsync(1100));
+    const message = screen.getByRole("status", { name: "数据中心状态" });
+    expect(message).toHaveTextContent(outcome);
+    expect(message).toHaveTextContent(detail);
+    expect(message).toHaveTextContent("写入 4 行");
   });
 
   it("keeps capital-flow missing rows authoritative while syncing", async () => {
@@ -1124,22 +1260,6 @@ describe("DataCenter", () => {
 
   it("waits for the capital-flow job to finish before starting the full-market sync", async () => {
     const user = setupUser();
-    const flowJob = {
-      job_id: "flow-chain",
-      mode: "capital_flow_backfill",
-      status: "running",
-      total_symbols: 3,
-      completed_symbols: 1,
-      failed_symbols: 0,
-      processed_symbols: 1,
-      skipped_symbols: 0,
-      imported_rows: 4,
-      returned_rows: 6,
-      current_symbol: "000002",
-      start_date: "2026-06-01",
-      end_date: "2026-06-05",
-      errors: []
-    };
     apiMocks.fetchCapitalFlow.mockResolvedValue({
       status: "ok",
       imported_rows: 0,
@@ -1193,6 +1313,8 @@ describe("DataCenter", () => {
     expect(apiMocks.startFullMarketSync).not.toHaveBeenCalled();
 
     // 资金流 job 结束 → 轮询到 completed → 自动衔接全市场日线
+    const refresh = deferred<{ coverage: typeof coverage }>();
+    apiMocks.loadDataServiceHealth.mockReturnValueOnce(refresh.promise);
     apiMocks.loadSyncJob.mockResolvedValue({
       job: { ...flowJob, status: "completed", completed_symbols: 3, processed_symbols: 3, current_symbol: null, imported_rows: 12 }
     });
@@ -1200,11 +1322,83 @@ describe("DataCenter", () => {
       await vi.advanceTimersByTimeAsync(1100);
     });
 
+    const download = screen.getByRole("button", { name: "下载日线历史" });
+    expect(download).toBeDisabled();
+    await user.click(download);
+    expect(apiMocks.startFullMarketSync).not.toHaveBeenCalled();
+    await act(async () => refresh.resolve({ coverage }));
+    expect(apiMocks.startFullMarketSync).toHaveBeenCalledTimes(1);
+    expect(download).toBeEnabled();
     await waitFor(() => expect(apiMocks.startFullMarketSync).toHaveBeenCalledWith(
       "http://127.0.0.1:9011",
       "2026-06-01",
       "2026-06-05"
     ));
+  });
+
+  it("discards the pending full-market continuation when switching warehouses", async () => {
+    const refresh = deferred<{ coverage: typeof coverage }>();
+    apiMocks.fetchCapitalFlow.mockResolvedValue({ coverage, job: flowJob });
+    apiMocks.loadSyncJob.mockResolvedValue({ job: { ...flowJob, status: "completed" } });
+    const onCoverageChange = vi.fn();
+    const { rerender } = render(<DataCenter cacheDir="A" coverage={coverage} onCoverageChange={onCoverageChange} />);
+    await screen.findByText(/http:\/\/127\.0\.0\.1:9011/);
+    apiMocks.loadDataServiceHealth.mockReturnValueOnce(refresh.promise);
+    await setupUser().click(screen.getByRole("button", { name: "按窗口补齐" }));
+    await act(async () => { await vi.advanceTimersByTimeAsync(1100); });
+    expect(apiMocks.loadDataServiceHealth).toHaveBeenCalledTimes(2);
+    rerender(<DataCenter cacheDir="B" coverage={coverage} onCoverageChange={onCoverageChange} />);
+    await waitFor(() => expect(apiMocks.loadDataServiceHealth).toHaveBeenCalledTimes(3));
+    await act(async () => refresh.resolve({ coverage: staleRecentCoverage }));
+    expect(apiMocks.startFullMarketSync).not.toHaveBeenCalled();
+    expect(onCoverageChange).toHaveBeenLastCalledWith(coverage);
+    expect(screen.getByRole("button", { name: "下载日线历史" })).toBeEnabled();
+  });
+
+  it("does not launch daily sync when the initial capital flow request finishes after unmount", async () => {
+    const fetch = deferred<{ coverage: typeof coverage }>();
+    apiMocks.fetchCapitalFlow.mockReturnValueOnce(fetch.promise);
+    const { unmount } = render(<DataCenter cacheDir="A" coverage={coverage} onCoverageChange={vi.fn()} />);
+    await screen.findByText(/http:\/\/127\.0\.0\.1:9011/);
+    await setupUser().click(screen.getByRole("button", { name: "按窗口补齐" }));
+    unmount();
+    await act(async () => fetch.resolve({ coverage }));
+    expect(apiMocks.startFullMarketSync).not.toHaveBeenCalled();
+  });
+
+  it("ignores an older running poll after cancellation is acknowledged and keeps polling", async () => {
+    const user = setupUser();
+    const poll = deferred<{ job: typeof flowJob }>();
+    apiMocks.fetchCapitalFlow.mockResolvedValue({ coverage, job: flowJob });
+    apiMocks.loadSyncJob.mockReturnValueOnce(poll.promise).mockResolvedValue({ job: { ...flowJob, status: "cancelled" } });
+    apiMocks.cancelSyncJob.mockResolvedValue({ job: { ...flowJob, status: "cancelling" } });
+    render(<DataCenter cacheDir="A" coverage={coverage} onCoverageChange={vi.fn()} />);
+    await screen.findByText(/http:\/\/127\.0\.0\.1:9011/);
+    await user.click(screen.getByRole("button", { name: "按窗口补齐" }));
+    await act(async () => { await vi.advanceTimersByTimeAsync(1100); });
+    await user.click(screen.getByRole("button", { name: "停止任务" }));
+    await act(async () => poll.resolve({ job: flowJob }));
+    expect(screen.getByRole("button", { name: "正在停止" })).toBeDisabled();
+    await act(async () => { await vi.advanceTimersByTimeAsync(1100); });
+    expect(screen.getByRole("status", { name: "数据中心状态" })).toHaveTextContent("资金流补齐已停止");
+    expect(apiMocks.startFullMarketSync).not.toHaveBeenCalled();
+  });
+
+  it("resumes polling after cancellation fails even while the log request is pending", async () => {
+    const user = setupUser();
+    apiMocks.fetchCapitalFlow.mockResolvedValue({ coverage, job: flowJob });
+    apiMocks.loadSyncJob.mockResolvedValue({ job: { ...flowJob, status: "completed" } });
+    apiMocks.cancelSyncJob.mockRejectedValueOnce(new Error("停止超时"));
+    render(<DataCenter cacheDir="A" coverage={coverage} onCoverageChange={vi.fn()} />);
+    await screen.findByText(/http:\/\/127\.0\.0\.1:9011/);
+    await user.click(screen.getByRole("button", { name: "按窗口补齐" }));
+    apiMocks.loadDataServiceLogs.mockReturnValueOnce(new Promise(() => {}));
+    await user.click(screen.getByRole("button", { name: "停止任务" }));
+    await screen.findByText("停止超时");
+    await act(async () => { await vi.advanceTimersByTimeAsync(1100); });
+    expect(apiMocks.loadSyncJob).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole("status", { name: "数据中心状态" })).toHaveTextContent("资金流补齐完成");
+    expect(apiMocks.startFullMarketSync).not.toHaveBeenCalled();
   });
 
   it("keeps starting the full-market sync when the capital-flow fetch fails", async () => {
