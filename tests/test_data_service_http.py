@@ -78,6 +78,15 @@ def _request_get_ndjson(url: str) -> list[dict]:
         return [json.loads(line) for line in response.read().decode("utf-8").splitlines() if line.strip()]
 
 
+def _set_offline_market_sources(provider: RealtimeMarketProvider, requester) -> None:
+    # AKShare、浏览器和独立的 cookie worker 不经过 requester，不能让实盘数据混入固定行情。
+    provider.requester = requester
+    provider.ths_cookie_getter = lambda _timeout: None
+    provider._fetch_akshare_breadth = lambda _diagnostics: None
+    provider._fetch_akshare_sector_rows = lambda _board_type: []
+    provider._heavy_market_provider = HeavyMarketCrawlerProvider(requester=requester)
+
+
 def _fake_realtime_snapshot() -> RealtimeMarketSnapshot:
     from datetime import datetime
 
@@ -1782,7 +1791,7 @@ def test_service_realtime_market_snapshot_prefers_ths_concept_page_and_skips_eas
 
     server = create_server(host="127.0.0.1", port=0, cache_dir=tmp_path)
     server.state.warehouse.write_daily_bars(sample_daily_bars())
-    server.state.realtime_provider.requester = requester
+    _set_offline_market_sources(server.state.realtime_provider, requester)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
@@ -1882,7 +1891,7 @@ def test_service_realtime_market_snapshot_prefers_cls_breadth_and_hot_plate(tmp_
 
     server = create_server(host="127.0.0.1", port=0, cache_dir=tmp_path)
     server.state.warehouse.write_daily_bars(sample_daily_bars())
-    server.state.realtime_provider.requester = requester
+    _set_offline_market_sources(server.state.realtime_provider, requester)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
@@ -1960,7 +1969,7 @@ def test_service_realtime_market_snapshot_prefers_ths_concept_quotes_over_indust
 
     server = create_server(host="127.0.0.1", port=0, cache_dir=tmp_path)
     server.state.warehouse.write_daily_bars(sample_daily_bars())
-    server.state.realtime_provider.requester = requester
+    _set_offline_market_sources(server.state.realtime_provider, requester)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
@@ -2019,7 +2028,7 @@ def test_service_realtime_market_snapshot_falls_back_to_eastmoney_sector_api_wit
 
     server = create_server(host="127.0.0.1", port=0, cache_dir=tmp_path)
     server.state.warehouse.write_daily_bars(sample_daily_bars())
-    server.state.realtime_provider.requester = requester
+    _set_offline_market_sources(server.state.realtime_provider, requester)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
@@ -2183,7 +2192,8 @@ def test_realtime_provider_bounds_slow_ths_sector_sources_before_eastmoney_fallb
             )
         return FakeResponse({"data": {"diff": []}})
 
-    provider = RealtimeMarketProvider(Warehouse(tmp_path), requester=requester)
+    provider = RealtimeMarketProvider(Warehouse(tmp_path))
+    _set_offline_market_sources(provider, requester)
     provider.timeout = 4.0
     provider.sector_time_budget = 3.0
 
@@ -2442,7 +2452,7 @@ def test_service_realtime_market_snapshot_parses_sub_one_ths_concept_pct_as_perc
 
     server = create_server(host="127.0.0.1", port=0, cache_dir=tmp_path)
     server.state.warehouse.write_daily_bars(sample_daily_bars())
-    server.state.realtime_provider.requester = requester
+    _set_offline_market_sources(server.state.realtime_provider, requester)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
@@ -2490,7 +2500,7 @@ def test_service_realtime_market_snapshot_sorts_ths_concept_percent_units(tmp_pa
 
     server = create_server(host="127.0.0.1", port=0, cache_dir=tmp_path)
     server.state.warehouse.write_daily_bars(sample_daily_bars())
-    server.state.realtime_provider.requester = requester
+    _set_offline_market_sources(server.state.realtime_provider, requester)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
@@ -2549,7 +2559,7 @@ def test_service_realtime_market_snapshot_falls_back_to_ths_industry_page_when_c
 
     server = create_server(host="127.0.0.1", port=0, cache_dir=tmp_path)
     server.state.warehouse.write_daily_bars(sample_daily_bars())
-    server.state.realtime_provider.requester = requester
+    _set_offline_market_sources(server.state.realtime_provider, requester)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
@@ -2599,7 +2609,7 @@ def test_service_realtime_market_snapshot_uses_ths_market_summary_breadth_when_a
 
     server = create_server(host="127.0.0.1", port=0, cache_dir=tmp_path)
     server.state.warehouse.write_daily_bars(sample_daily_bars())
-    server.state.realtime_provider.requester = requester
+    _set_offline_market_sources(server.state.realtime_provider, requester)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
@@ -2681,7 +2691,7 @@ def test_service_realtime_market_snapshot_rejects_partial_sina_breadth_before_fa
 
     server = create_server(host="127.0.0.1", port=0, cache_dir=tmp_path)
     server.state.warehouse.write_daily_bars(bars)
-    server.state.realtime_provider.requester = requester
+    _set_offline_market_sources(server.state.realtime_provider, requester)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
@@ -2699,7 +2709,7 @@ def test_service_realtime_market_snapshot_rejects_partial_sina_breadth_before_fa
 
 def test_realtime_provider_rejects_partial_live_breadth_with_diagnostics(tmp_path):
     warehouse = Warehouse(tmp_path)
-    provider = RealtimeMarketProvider(warehouse)
+    provider = RealtimeMarketProvider(warehouse, ths_cookie_getter=lambda _timeout: None)
     diagnostics: list[str] = []
 
     provider._latest_local_symbol_count = lambda: 5100
@@ -2946,7 +2956,7 @@ def test_realtime_provider_heavy_breadth_uses_browser_provider_after_public_html
     def requester(*args, **kwargs):
         raise RuntimeError("public html blocked")
 
-    provider.requester = requester
+    _set_offline_market_sources(provider, requester)
 
     class FakeBrowserProvider:
         def fetch_breadth_from_dom(self, url):
@@ -3129,7 +3139,7 @@ def test_service_realtime_market_snapshot_uses_local_breadth_without_eastmoney_w
 
     server = create_server(host="127.0.0.1", port=0, cache_dir=tmp_path)
     server.state.warehouse.write_daily_bars(sample_daily_bars())
-    server.state.realtime_provider.requester = requester
+    _set_offline_market_sources(server.state.realtime_provider, requester)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
@@ -3520,7 +3530,7 @@ def test_service_realtime_market_snapshot_tracks_yesterday_strong_sectors_from_l
 
     server = create_server(host="127.0.0.1", port=0, cache_dir=tmp_path)
     server.state.warehouse.write_daily_bars(pd.DataFrame(rows))
-    server.state.realtime_provider.requester = requester
+    _set_offline_market_sources(server.state.realtime_provider, requester)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
@@ -3579,7 +3589,7 @@ def test_service_realtime_market_snapshot_prefers_ths_market_summary_breadth(tmp
 
     server = create_server(host="127.0.0.1", port=0, cache_dir=tmp_path)
     server.state.warehouse.write_daily_bars(sample_daily_bars())
-    server.state.realtime_provider.requester = requester
+    _set_offline_market_sources(server.state.realtime_provider, requester)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
@@ -3670,7 +3680,7 @@ def test_service_realtime_market_snapshot_prefers_ths_industry_quotes_over_hot_r
 
     server = create_server(host="127.0.0.1", port=0, cache_dir=tmp_path)
     server.state.warehouse.write_daily_bars(sample_daily_bars())
-    server.state.realtime_provider.requester = requester
+    _set_offline_market_sources(server.state.realtime_provider, requester)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
@@ -3747,7 +3757,7 @@ def test_service_realtime_market_snapshot_does_not_use_raw_hot_reason_pct_when_q
 
     server = create_server(host="127.0.0.1", port=0, cache_dir=tmp_path)
     server.state.warehouse.write_daily_bars(sample_daily_bars())
-    server.state.realtime_provider.requester = requester
+    _set_offline_market_sources(server.state.realtime_provider, requester)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
@@ -3807,7 +3817,7 @@ def test_service_realtime_market_snapshot_falls_back_to_ths_industry_html(tmp_pa
 
     server = create_server(host="127.0.0.1", port=0, cache_dir=tmp_path)
     server.state.warehouse.write_daily_bars(sample_daily_bars())
-    server.state.realtime_provider.requester = requester
+    _set_offline_market_sources(server.state.realtime_provider, requester)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
@@ -3855,7 +3865,7 @@ def test_service_realtime_market_snapshot_parses_current_sina_sector_payload(tmp
 
     server = create_server(host="127.0.0.1", port=0, cache_dir=tmp_path)
     server.state.warehouse.write_daily_bars(sample_daily_bars())
-    server.state.realtime_provider.requester = requester
+    _set_offline_market_sources(server.state.realtime_provider, requester)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
@@ -3917,7 +3927,7 @@ def test_service_realtime_market_snapshot_prefers_sina_sector_over_hot_reason_la
 
     server = create_server(host="127.0.0.1", port=0, cache_dir=tmp_path)
     server.state.warehouse.write_daily_bars(sample_daily_bars())
-    server.state.realtime_provider.requester = requester
+    _set_offline_market_sources(server.state.realtime_provider, requester)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:

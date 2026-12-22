@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import subprocess
 import sys
 import time
 from datetime import UTC, datetime
+from types import SimpleNamespace
 
 import pytest
 from astock_backtester.data.briefing import (
@@ -57,7 +59,13 @@ def test_resolves_ths_cookie_runtime_next_to_frozen_sidecar(tmp_path, monkeypatc
 
 
 def test_ths_cookie_worker_hides_console_on_windows(monkeypatch):
-    monkeypatch.setattr(sys, "platform", "win32")
+    if sys.platform != "win32":
+        assert _subprocess_startup_kwargs() == {}
+        # 其他平台的 subprocess 没有这些属性，Windows CI 仍走原生实现。
+        monkeypatch.setattr(subprocess, "STARTUPINFO", lambda: SimpleNamespace(dwFlags=0), raising=False)
+        monkeypatch.setattr(subprocess, "STARTF_USESHOWWINDOW", 1, raising=False)
+        monkeypatch.setattr(subprocess, "SW_HIDE", 0, raising=False)
+        monkeypatch.setattr(sys, "platform", "win32")
 
     kwargs = _subprocess_startup_kwargs()
 
