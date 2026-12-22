@@ -54,20 +54,20 @@ export function useMarketPolling({
           next_refresh_ms: refreshIntervalForPhase(phase)
         }));
       }
+      const applySnapshot = (snapshot: RealtimeMarketSnapshot, isPartial = false) => {
+        if (cancelled || (isPartial && hasCompleteSnapshot)) {
+          return;
+        }
+        if (!isPartial && snapshot.status !== "unavailable") {
+          hasCompleteSnapshot = true;
+        }
+        setMarketSnapshot((current) => (snapshot.status === "unavailable" && current ? current : snapshot));
+        const nextPhase = snapshot.market_phase ?? phase;
+        const missingBreadth = snapshot.breadth == null && snapshot.status !== "unavailable";
+        nextRefreshMs = refreshIntervalForMarketResult(nextPhase, snapshot.diagnostics, snapshot.status === "unavailable", missingBreadth);
+        setMarketRefreshMeta((current) => nextMarketRefreshMeta(current, snapshot, phase, isPartial));
+      };
       try {
-        const applySnapshot = (snapshot: RealtimeMarketSnapshot, isPartial = false) => {
-          if (cancelled || (isPartial && hasCompleteSnapshot)) {
-            return;
-          }
-          if (!isPartial && snapshot.status !== "unavailable") {
-            hasCompleteSnapshot = true;
-          }
-          setMarketSnapshot((current) => (snapshot.status === "unavailable" && current ? current : snapshot));
-          const nextPhase = snapshot.market_phase ?? phase;
-          const missingBreadth = snapshot.breadth == null && snapshot.status !== "unavailable";
-          nextRefreshMs = refreshIntervalForMarketResult(nextPhase, snapshot.diagnostics, snapshot.status === "unavailable", missingBreadth);
-          setMarketRefreshMeta((current) => nextMarketRefreshMeta(current, snapshot, phase, isPartial));
-        };
         const snapshot = await loadRealtimeMarketSnapshotStream(dataService.base_url, {
           onSnapshot: (partial) => applySnapshot(partial, true)
         }, { signal: requestController.signal });
@@ -77,17 +77,7 @@ export function useMarketPolling({
           return;
         }
         try {
-          const snapshot = await loadRealtimeMarketSnapshot(dataService.base_url);
-          if (!cancelled) {
-            if (snapshot.status !== "unavailable") {
-              hasCompleteSnapshot = true;
-            }
-            setMarketSnapshot((current) => (snapshot.status === "unavailable" && current ? current : snapshot));
-            const nextPhase = snapshot.market_phase ?? phase;
-            const missingBreadth = snapshot.breadth == null && snapshot.status !== "unavailable";
-            nextRefreshMs = refreshIntervalForMarketResult(nextPhase, snapshot.diagnostics, snapshot.status === "unavailable", missingBreadth);
-            setMarketRefreshMeta((current) => nextMarketRefreshMeta(current, snapshot, phase));
-          }
+          applySnapshot(await loadRealtimeMarketSnapshot(dataService.base_url));
         } catch (fallbackCaught) {
           if (!cancelled) {
             const reason = fallbackCaught instanceof Error

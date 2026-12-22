@@ -1,11 +1,11 @@
 import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
 import { Activity, Database, Flame, Gauge, ShieldAlert, Sparkles } from "lucide-react";
 import { AiAssistantPanel } from "./components/AiAssistantPanel";
-import { aiParseConditions, loadAiNewsDigest, loadAiStatus } from "./aiApi";
-import { isTauriRuntime as isTauri } from "./tauriRuntime";
+import { aiParseConditions, loadAiStatus } from "./aiApi";
+import { isTauriRuntime } from "./tauriRuntime";
 import { useAiEventStream } from "./hooks/useAiEventStream";
 import { useMarketModules } from "./hooks/useMarketModules";
-import type { AiConditionParseResult, AiDigestItem, AiInsight, AiStatus as AiStatusView, AiTask } from "./aiTypes";
+import type { AiConditionParseResult, AiInsight, AiStatus as AiStatusView, AiTask } from "./aiTypes";
 import "./ai-panel.css";
 import { useMarketPolling } from "./hooks/useMarketPolling";
 import {
@@ -263,7 +263,6 @@ export function App() {
   const [aiTask, setAiTask] = useState<AiTask | null>(null);
   const [aiInsights, setAiInsights] = useState<AiInsight[]>([]);
   const [aiUnseenInsights, setAiUnseenInsights] = useState(0);
-  const [aiDigest, setAiDigest] = useState<AiDigestItem[]>([]);
   const [aiStatus, setAiStatus] = useState<AiStatusView | null>(null);
 
   useEffect(() => {
@@ -515,6 +514,7 @@ export function App() {
   const {
     marketCommentary,
     marketNews,
+    aiDigest,
     isLoadingNews,
     clsFinance,
     isLoadingClsFinance,
@@ -526,35 +526,9 @@ export function App() {
     isLoadingRiskAlerts,
     recommendedStrategies,
     refreshNews,
+    refreshAiDigest,
     refreshRiskAlerts
   } = useMarketModules(dataService, coverage);
-
-  const loadAiDigest = useCallback(
-    async (isCancelled: () => boolean): Promise<boolean> => {
-      if (!dataService) {
-        return false;
-      }
-      try {
-        const digest = await loadAiNewsDigest(dataService.base_url);
-        if (!isCancelled()) {
-          setAiDigest(digest.items ?? []);
-        }
-        return (digest.items ?? []).length > 0;
-      } catch {
-        // AI 简报不可用（未配置模型等）时保持空列表，不影响原始资讯模块。
-        return false;
-      }
-    },
-    [dataService]
-  );
-
-  useEffect(() => {
-    let cancelled = false;
-    void loadAiDigest(() => cancelled);
-    return () => {
-      cancelled = true;
-    };
-  }, [loadAiDigest]);
 
   useAiEventStream({
     baseUrl: dataService?.base_url ?? null,
@@ -570,7 +544,7 @@ export function App() {
       } else if (module === "risk") {
         refreshRiskAlerts();
       } else if (module === "ai_news") {
-        void loadAiDigest(() => false);
+        refreshAiDigest();
       }
     }
   });
@@ -713,14 +687,22 @@ export function App() {
           <span className="status-pill"><Database size={16} aria-hidden="true" /> 本地缓存</span>
         </div>
       </header>
-      {!isTauri ? (
+      {import.meta.env.DEV && !isTauriRuntime() ? (
         <div className="preview-banner" role="status">
-          浏览器预览：页面展示的是演示数据，回测/行情/补数据等操作仅在桌面端（Tauri）生效。
+          浏览器预览使用演示数据。请在桌面端查看真实行情、补齐数据和运行回测。
         </div>
       ) : null}
       <div className="market-news-layout">
         <MarketDashboard snapshot={marketSnapshot} commentary={marketCommentary} isLoading={isLoadingMarket} refreshMeta={marketRefreshMeta} />
-        <NewsPanel news={marketNews} aiDigest={aiDigest} isLoading={isLoadingNews} onRefresh={refreshNews} />
+        <NewsPanel
+          news={marketNews}
+          aiDigest={aiDigest}
+          isLoading={isLoadingNews}
+          onRefresh={() => {
+            refreshNews();
+            refreshAiDigest();
+          }}
+        />
       </div>
       <div className="market-insight-layout">
         <ClsFinancePanel finance={clsFinance} isLoading={isLoadingClsFinance} />
