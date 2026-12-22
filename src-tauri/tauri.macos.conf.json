@@ -1,0 +1,9 @@
+{
+  "build": {
+    "beforeDevCommand": "npm run dev -- --strictPort"
+  },
+  "bundle": {
+    "resources": [],
+    "icon": ["icons/128x128.png"]
+  }
+}

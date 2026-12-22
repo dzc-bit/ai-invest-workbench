@@ -1,11 +1,11 @@
 import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
 import { Activity, Database, Flame, Gauge, ShieldAlert, Sparkles } from "lucide-react";
 import { AiAssistantPanel } from "./components/AiAssistantPanel";
-import { aiParseConditions, loadAiNewsDigest, loadAiStatus } from "./aiApi";
-import { isTauriRuntime as isTauri } from "./tauriRuntime";
+import { aiParseConditions, loadAiStatus } from "./aiApi";
+import { isTauriRuntime } from "./tauriRuntime";
 import { useAiEventStream } from "./hooks/useAiEventStream";
 import { useMarketModules } from "./hooks/useMarketModules";
-import type { AiConditionParseResult, AiDigestItem, AiInsight, AiStatus as AiStatusView, AiTask } from "./aiTypes";
+import type { AiConditionParseResult, AiInsight, AiStatus as AiStatusView, AiTask } from "./aiTypes";
 import "./ai-panel.css";
 import { useMarketPolling } from "./hooks/useMarketPolling";
 import {
@@ -29,8 +29,8 @@ import {
   strategySignature
 } from "./savedStrategies";
 import { useSavedStrategyStore } from "./useSavedStrategyStore";
-import { StrategyWorkbench } from "./components/StrategyWorkbench";
-import { TradesTable } from "./components/TradesTable";
+import { StrategyWorkbench, symbolValidationMessage } from "./components/StrategyWorkbench";
+import { tradeIdentity, TradesTable } from "./components/TradesTable";
 import { TonghuashunBriefingPanel } from "./components/TonghuashunBriefingPanel";
 import { UpdatePanel } from "./components/UpdatePanel";
 import { initialMarketRefreshMeta } from "./marketRefresh";
@@ -207,16 +207,10 @@ function validateBacktestSettings(settings: BacktestSettingsConfig, draftErrors:
 
 type BacktestTrade = BacktestResult["trades"][number];
 
-function tradeIdentity(trade: BacktestTrade): string {
-  return `${trade.symbol}-${trade.buy_signal_date}-${trade.buy_date}`;
-}
-
 function mergeBacktestTrades(current: BacktestTrade[], incoming: BacktestTrade[]): BacktestTrade[] {
-  const incomingKeys = new Set(incoming.map(tradeIdentity));
-  return [
-    ...incoming,
-    ...current.filter((trade) => !incomingKeys.has(tradeIdentity(trade)))
-  ];
+  // 同一批内可能先开仓再平仓。按交易身份保留最后一次更新，新批次仍排在前面。
+  const updates = new Map(incoming.map((trade) => [tradeIdentity(trade), trade]));
+  return [...updates.values(), ...current.filter((trade) => !updates.has(tradeIdentity(trade)))];
 }
 
 // 流式 trade 的合帧间隔：后端是逐行 flush 的 NDJSON，每读一批就 setState 一次
@@ -226,8 +220,14 @@ const TRADE_FLUSH_INTERVAL_MS = 120;
 
 export function App() {
   const [coverage, setCoverage] = useState<DatasetCoverage[]>([]);
-  const [result, setResult] = useState<BacktestResult | null>(null);
-  const [streamedTrades, setStreamedTrades] = useState<BacktestResult["trades"]>([]);
+  // 报告使用触发该次回测的参数，编辑器后续改动和覆盖日期刷新不能改写已完成的回测。
+  const [completedRun, setCompletedRun] = useState<{
+    result: BacktestResult;
+    strategy: StrategyConfig;
+    settings: BacktestSettingsConfig;
+  } | null>(null);
+  const result = completedRun?.result ?? null;
+  const [visibleTrades, setVisibleTrades] = useState<BacktestResult["trades"]>([]);
   const [strategy, setStrategy] = useState<StrategyConfig>(defaultStrategy);
   const [settings, setSettings] = useState<BacktestSettingsConfig>(defaultSettings);
   const [error, setError] = useState<string | null>(null);
@@ -248,11 +248,10 @@ export function App() {
     isMutating: isMutatingStrategies,
     error: strategyLoadError
   } = useSavedStrategyStore();
-  const [conditionValidation, setConditionValidation] = useState<ConditionValidationResult | null>(null);
   // 流式 trade 的缓冲：只在合帧时刻写进 state，避免每条 trade 一次全树渲染。
   const pendingTradesRef = useRef<BacktestTrade[]>([]);
   const tradeFlushTimerRef = useRef<number | null>(null);
-  const [isValidatingCondition, setIsValidatingCondition] = useState(false);
+  const symbolCheckId = useRef(0);
   const [stockSymbolValidation, setStockSymbolValidation] = useState<StockSymbolValidationResult | null>(null);
   const [isValidatingStockSymbols, setIsValidatingStockSymbols] = useState(false);
   const [settingsDraftErrors, setSettingsDraftErrors] = useState<string[]>([]);
@@ -263,7 +262,6 @@ export function App() {
   const [aiTask, setAiTask] = useState<AiTask | null>(null);
   const [aiInsights, setAiInsights] = useState<AiInsight[]>([]);
   const [aiUnseenInsights, setAiUnseenInsights] = useState(0);
-  const [aiDigest, setAiDigest] = useState<AiDigestItem[]>([]);
   const [aiStatus, setAiStatus] = useState<AiStatusView | null>(null);
 
   useEffect(() => {
@@ -371,20 +369,17 @@ export function App() {
     setCoverage((current) => (sameCoverage(current, nextCoverage) ? current : nextCoverage));
   }, []);
 
-  const handleSettingsChange = useCallback((nextSettings: BacktestSettingsConfig) => {
-    setSettings((current) => {
-      if (nextSettings.start_date !== current.start_date || nextSettings.end_date !== current.end_date) {
-        setSettingsDateTouched(true);
-      }
-      if (
-        nextSettings.stock_pool !== current.stock_pool ||
-        nextSettings.custom_symbols.join(",") !== current.custom_symbols.join(",")
-      ) {
-        setStockSymbolValidation(null);
-      }
-      return nextSettings;
-    });
-  }, []);
+  const handleSettingsChange = (next: BacktestSettingsConfig) => {
+    if (next.start_date !== settings.start_date || next.end_date !== settings.end_date) {
+      setSettingsDateTouched(true);
+    }
+    if (next.stock_pool !== settings.stock_pool || next.custom_symbols !== settings.custom_symbols) {
+      symbolCheckId.current += 1;
+      setStockSymbolValidation(null);
+      setIsValidatingStockSymbols(false);
+    }
+    setSettings(next);
+  };
 
   useEffect(() => {
     if (settingsDateTouched) {
@@ -419,20 +414,17 @@ export function App() {
       return;
     }
     pendingTradesRef.current = [];
-    setStreamedTrades((current) => mergeBacktestTrades(current, buffered));
+    setVisibleTrades((current) => mergeBacktestTrades(current, buffered));
   }, []);
 
   // 一条 trade 先入缓冲，到点才 flush：把"每批一次 setState"压成每秒几次。
   const bufferTrade = useCallback(
     (trade: BacktestTrade) => {
-      pendingTradesRef.current = [...pendingTradesRef.current, trade];
+      pendingTradesRef.current.push(trade);
       if (tradeFlushTimerRef.current !== null) {
         return;
       }
-      tradeFlushTimerRef.current = window.setTimeout(() => {
-        tradeFlushTimerRef.current = null;
-        flushPendingTrades();
-      }, TRADE_FLUSH_INTERVAL_MS);
+      tradeFlushTimerRef.current = window.setTimeout(flushPendingTrades, TRADE_FLUSH_INTERVAL_MS);
     },
     [flushPendingTrades]
   );
@@ -445,61 +437,46 @@ export function App() {
       setRunPhases([]);
       return;
     }
-    if (settings.stock_pool === "custom") {
-      const symbolValidation = await validateCustomStockSymbols(settings.custom_symbols);
-      if (!symbolValidation?.ok) {
-        const invalidSymbols = symbolValidation?.invalid_symbols.length
-          ? symbolValidation.invalid_symbols.join("、")
-          : settings.custom_symbols.join("、");
-        setError(`自选代码包含无效股票代码：${invalidSymbols}`);
-        setRunProgressMessage(null);
-        setRunPhases([]);
-        return;
-      }
-    }
+    setIsRunningBacktest(true);
+    setError(null);
+    setRunPhases(["校验参数"]);
+    setRunProgressMessage("正在校验回测参数。");
     try {
-      setError(null);
-      setResult(null);
-      setStreamedTrades([]);
-      pendingTradesRef.current = [];
-      if (tradeFlushTimerRef.current !== null) {
-        window.clearTimeout(tradeFlushTimerRef.current);
-        tradeFlushTimerRef.current = null;
+      let runSettings = settings;
+      if (settings.stock_pool === "custom") {
+        const validation = await validateCustomStockSymbols(settings.custom_symbols);
+        if (!validation.ok) {
+          setError(symbolValidationMessage(validation));
+          setRunProgressMessage(null);
+          setRunPhases([]);
+          return;
+        }
+        runSettings = { ...settings, custom_symbols: validation.normalized_symbols };
       }
-      setIsRunningBacktest(true);
+      setCompletedRun(null);
+      setVisibleTrades([]);
       setRunProgressMessage("正在准备历史数据与策略条件。");
-      setRunPhases(["校验参数", "读取本地数据"]);
-      window.setTimeout(() => setRunPhases((current) => (current.length < 3 ? [...current, "计算指标"] : current)), 120);
-      window.setTimeout(() => setRunPhases((current) => (current.length < 4 ? [...current, "撮合交易"] : current)), 260);
+      // 流式阶段由服务报告。预览和非流式回测也只在 Promise 完成时合并一次最终结果。
       const nextResult = dataService
-        ? await runBacktestStreamWithDataService(dataService.base_url, strategy, settings, {
+        ? await runBacktestStreamWithDataService(dataService.base_url, strategy, runSettings, {
             onPhase: (phase) =>
               setRunPhases((current) => (current.includes(phase) ? current : [...current, phase])),
             onProgress: (event) => setRunProgressMessage(event.message),
-            onTrade: bufferTrade,
-            onResult: (completed) => {
-              setResult(completed);
-              // 先把缓冲里的流式 trade 落定，再用最终结果合并：合成一个数组传
-              // 进去的话，merge 只对 incoming 与 current 之间去重、不去重
-              // incoming 内部，同身份的流式副本与结果副本会双双留下（React
-              // 撞 key，表格出现重复行）。
-              flushPendingTrades();
-              setStreamedTrades((current) => mergeBacktestTrades(current, completed.trades));
-              setRunProgressMessage("回测完成，已生成收益曲线和交易明细。");
-            }
+            onTrade: bufferTrade
           })
-        : await runConfiguredBacktest(strategy, settings);
-      setResult(nextResult);
+        : await runConfiguredBacktest(strategy, runSettings);
       flushPendingTrades();
-      setStreamedTrades((current) => mergeBacktestTrades(current, nextResult.trades));
+      setCompletedRun({ result: nextResult, strategy, settings: runSettings });
+      setVisibleTrades((current) => mergeBacktestTrades(current, nextResult.trades));
+      setRunProgressMessage("回测完成，已生成收益曲线和交易明细。");
       queueStrategySavePrompt(strategy);
-      setRunPhases(["校验参数", "读取本地数据", "计算指标", "撮合交易", "生成结果"]);
     } catch (caught) {
+      // 中断时也要显示最后一批已收到的交易。
+      flushPendingTrades();
       setError(translateError(caught));
       setRunProgressMessage(null);
+      setRunPhases([]);
     } finally {
-      // 收尾时把缓冲里剩下的补进去：中断路径也要保留已收到的交易。
-      flushPendingTrades();
       setIsRunningBacktest(false);
     }
   };
@@ -515,6 +492,7 @@ export function App() {
   const {
     marketCommentary,
     marketNews,
+    aiDigest,
     isLoadingNews,
     clsFinance,
     isLoadingClsFinance,
@@ -526,35 +504,9 @@ export function App() {
     isLoadingRiskAlerts,
     recommendedStrategies,
     refreshNews,
+    refreshAiDigest,
     refreshRiskAlerts
   } = useMarketModules(dataService, coverage);
-
-  const loadAiDigest = useCallback(
-    async (isCancelled: () => boolean): Promise<boolean> => {
-      if (!dataService) {
-        return false;
-      }
-      try {
-        const digest = await loadAiNewsDigest(dataService.base_url);
-        if (!isCancelled()) {
-          setAiDigest(digest.items ?? []);
-        }
-        return (digest.items ?? []).length > 0;
-      } catch {
-        // AI 简报不可用（未配置模型等）时保持空列表，不影响原始资讯模块。
-        return false;
-      }
-    },
-    [dataService]
-  );
-
-  useEffect(() => {
-    let cancelled = false;
-    void loadAiDigest(() => cancelled);
-    return () => {
-      cancelled = true;
-    };
-  }, [loadAiDigest]);
 
   useAiEventStream({
     baseUrl: dataService?.base_url ?? null,
@@ -570,7 +522,7 @@ export function App() {
       } else if (module === "risk") {
         refreshRiskAlerts();
       } else if (module === "ai_news") {
-        void loadAiDigest(() => false);
+        refreshAiDigest();
       }
     }
   });
@@ -588,65 +540,28 @@ export function App() {
     return validateConditionExpression(dataService.base_url, text, mode);
   };
 
-  const validateCustomStockSymbols = async (symbols: string[]): Promise<StockSymbolValidationResult | null> => {
-    const requested = symbols.map((symbol) => symbol.trim()).filter(Boolean);
-    if (requested.length === 0) {
-      const emptyResult: StockSymbolValidationResult = {
-        ok: false,
-        valid_symbols: [],
-        invalid_symbols: [],
-        normalized_symbols: [],
-        source: "empty"
-      };
-      setStockSymbolValidation(emptyResult);
-      return emptyResult;
-    }
-    if (!dataService) {
-      const serviceUnavailable: StockSymbolValidationResult = {
-        ok: false,
-        valid_symbols: [],
-        invalid_symbols: requested,
-        normalized_symbols: requested,
-        source: "service-unavailable"
-      };
-      setStockSymbolValidation(serviceUnavailable);
-      return serviceUnavailable;
-    }
+  const validateCustomStockSymbols = async (symbols: string[]): Promise<StockSymbolValidationResult> => {
+    const id = ++symbolCheckId.current;
+    const unavailable: StockSymbolValidationResult = {
+      ok: false,
+      valid_symbols: [],
+      invalid_symbols: [],
+      normalized_symbols: [],
+      source: dataService ? "request-failed" : "service-unavailable"
+    };
     setIsValidatingStockSymbols(true);
-    try {
-      const result = await validateStockSymbols(dataService.base_url, requested);
-      setStockSymbolValidation(result);
-      return result;
-    } catch {
-      const failed: StockSymbolValidationResult = {
-        ok: false,
-        valid_symbols: [],
-        invalid_symbols: requested,
-        normalized_symbols: requested,
-        source: "request-failed"
-      };
-      setStockSymbolValidation(failed);
-      return failed;
-    } finally {
+    const response = dataService
+      ? await validateStockSymbols(dataService.base_url, symbols).catch(() => unavailable)
+      : unavailable;
+    // 空代码（如仅输入市场前缀）可能在服务端规范化时被过滤，不能静默缩小股票池。
+    const validation = response.ok && response.normalized_symbols.length !== symbols.length
+      ? { ...response, ok: false, source: "incomplete" }
+      : response;
+    if (id === symbolCheckId.current) {
+      setStockSymbolValidation(validation);
       setIsValidatingStockSymbols(false);
     }
-  };
-
-  const handleValidateCondition = async (text: string) => {
-    setIsValidatingCondition(true);
-    try {
-      setConditionValidation(await validateConditionText(text));
-    } catch (caught) {
-      setConditionValidation({
-        ok: false,
-        normalized_text: text.trim(),
-        condition: null,
-        errors: [{ code: "request_failed", message: caught instanceof Error ? caught.message : "条件校验失败。" }],
-        examples: ["收盘价站上20日均线", "量比2日介于1.2到2.5"]
-      });
-    } finally {
-      setIsValidatingCondition(false);
-    }
+    return validation;
   };
 
   const coverageSymbols = coverage.reduce((sum, item) => sum + item.symbols, 0);
@@ -665,7 +580,6 @@ export function App() {
   const issueCount = result?.preflight_issues.length ?? 0;
   const riskAlertCount = riskAlerts?.items.length ?? 0;
   const closedTrades = result?.metrics.trade_count ?? 0;
-  const visibleTrades = result ? mergeBacktestTrades(streamedTrades, result.trades) : streamedTrades;
   const poolLabel = {
     all: "全A",
     main_board: "沪深主板",
@@ -713,14 +627,22 @@ export function App() {
           <span className="status-pill"><Database size={16} aria-hidden="true" /> 本地缓存</span>
         </div>
       </header>
-      {!isTauri ? (
+      {import.meta.env.DEV && !isTauriRuntime() ? (
         <div className="preview-banner" role="status">
-          浏览器预览：页面展示的是演示数据，回测/行情/补数据等操作仅在桌面端（Tauri）生效。
+          浏览器预览使用演示数据。请在桌面端查看真实行情、补齐数据和运行回测。
         </div>
       ) : null}
       <div className="market-news-layout">
         <MarketDashboard snapshot={marketSnapshot} commentary={marketCommentary} isLoading={isLoadingMarket} refreshMeta={marketRefreshMeta} />
-        <NewsPanel news={marketNews} aiDigest={aiDigest} isLoading={isLoadingNews} onRefresh={refreshNews} />
+        <NewsPanel
+          news={marketNews}
+          aiDigest={aiDigest}
+          isLoading={isLoadingNews}
+          onRefresh={() => {
+            refreshNews();
+            refreshAiDigest();
+          }}
+        />
       </div>
       <div className="market-insight-layout">
         <ClsFinancePanel finance={clsFinance} isLoading={isLoadingClsFinance} />
@@ -774,15 +696,11 @@ export function App() {
           onSettingsChange={handleSettingsChange}
           onStrategyChange={setStrategy}
           disabled={isRunningBacktest}
-          conditionValidation={conditionValidation}
-          isValidatingCondition={isValidatingCondition}
-          validationExamples={conditionValidation?.examples ?? []}
           recommendedStrategies={recommendedStrategies}
           savedStrategies={savedStrategies}
           isMutatingStrategies={isMutatingStrategies}
           strategySaveMessage={strategySaveMessage}
           pendingStrategySaveName={pendingStrategySave?.name ?? null}
-          onValidateCondition={handleValidateCondition}
           validateConditionText={validateConditionText}
           onApplySavedStrategy={applySavedStrategy}
           onDeleteSavedStrategy={deleteSavedStrategy}
@@ -812,8 +730,8 @@ export function App() {
               riskAlertCount={riskAlertCount}
               onOpenRiskAlerts={() => setRiskModalOpen(true)}
               aiBaseUrl={aiStatus?.configured ? dataService?.base_url ?? null : null}
-              strategy={strategy}
-              settings={settings}
+              strategy={completedRun?.strategy}
+              settings={completedRun?.settings}
               onAskAi={(task) => {
                 setAiTask(task);
                 setAiOpen(true);
@@ -821,7 +739,7 @@ export function App() {
               }}
             />
           </Suspense>
-          <TradesTable trades={isRunningBacktest ? streamedTrades : visibleTrades} />
+          <TradesTable trades={visibleTrades} />
         </div>
         <DataCenter
           cacheDir=".astock-cache"

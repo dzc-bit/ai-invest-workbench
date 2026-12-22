@@ -1,7 +1,8 @@
-import { render, screen, waitFor } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { expect, it, vi } from "vitest";
 import type { ReactNode } from "react";
 import type { BacktestResult } from "../types";
+import { defaultStrategy } from "../strategyDefaults";
 import { ResultsOverview } from "./ResultsOverview";
 
 vi.mock("recharts", () => ({
@@ -192,6 +193,28 @@ it("shows a friendly empty state when no stocks match today", () => {
 
   expect(screen.getByText("今日 user 模式候选")).toBeInTheDocument();
   expect(screen.getByText("今日没有股票命中当前策略")).toBeInTheDocument();
+});
+
+it("keeps open positions separate from completed trades in the overview and AI context", () => {
+  const result = buildResult({
+    metrics: { ...buildResult().metrics, trade_count: 0 },
+    trades: [{
+      symbol: "000001", buy_signal_date: "2026-06-01", buy_date: "2026-06-02", buy_price: 10,
+      shares: 100, planned_amount: 1000, buy_amount: 1000, target_position_pct: 0.01,
+      actual_position_pct: 0.01, buy_reason: [], sell_reason: [], blocked_reason: null
+    }]
+  });
+  const strategy = {
+    ...defaultStrategy,
+    exit_rules: [{ ...defaultStrategy.exit_rules[0], condition_id: "capital_flow_today_at_most" }]
+  };
+  const onAskAi = vi.fn();
+  render(<ResultsOverview result={result} strategy={strategy} onRun={vi.fn()} onOpenRiskAlerts={vi.fn()} onAskAi={onAskAi} />);
+  expect(screen.getByText(/仍有 1 笔持仓/)).toBeInTheDocument();
+  expect(screen.queryByText(/本次没有产生交易/)).not.toBeInTheDocument();
+  expect(screen.getByText("已启用资金面条件")).toBeInTheDocument();
+  fireEvent.click(screen.getByRole("button", { name: "让 AI 解读本次回测结果" }));
+  expect(onAskAi.mock.calls[0][0].context.payload).toMatchObject({ trade_count: 0, recent_trades: result.trades });
 });
 
 it("shows annualized return beside the other backtest metrics", () => {

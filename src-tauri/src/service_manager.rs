@@ -11,7 +11,7 @@ use std::{env, fs};
 use sha2::{Digest, Sha256};
 use tauri::{AppHandle, Manager};
 
-use crate::python_runtime::{backend_dir, project_root, python_command};
+use crate::python_runtime::{backend_dir, debug_cache_dir, project_root, python_command, runtime_data_dir_from_root};
 
 #[derive(Clone, serde::Serialize)]
 pub struct DataServiceStatus {
@@ -283,10 +283,7 @@ fn dedupe_paths(candidates: Vec<PathBuf>) -> Vec<PathBuf> {
 }
 
 fn workspace_cache_candidates_from_root(root: &Path, cache_dir: &str) -> Vec<PathBuf> {
-    dedupe_paths(vec![
-        root.join("运行产物").join("本地数据仓"),
-        root.join(cache_dir),
-    ])
+    dedupe_paths(vec![runtime_data_dir_from_root(root), root.join(cache_dir)])
 }
 
 fn runtime_workspace_root_from(start: &Path) -> Option<PathBuf> {
@@ -358,6 +355,10 @@ fn release_cache_candidates(cache_dir: &str) -> Vec<PathBuf> {
 
 fn resolve_cache_dir(cache_dir: &str) -> Result<String, String> {
     let path = Path::new(cache_dir);
+    if cfg!(all(debug_assertions, target_os = "macos")) && !path.is_absolute() {
+        let dir = debug_cache_dir(&project_root()?, cache_dir);
+        return Ok(dir.to_string_lossy().into_owned());
+    }
     if path.is_absolute() || cfg!(debug_assertions) {
         return Ok(cache_dir.to_string());
     }
@@ -470,7 +471,7 @@ pub fn hidden_process_creation_flags() -> u32 {
     0x08000000
 }
 
-#[cfg(not(windows))]
+#[cfg(all(not(windows), test))]
 pub fn hidden_process_creation_flags() -> u32 {
     0
 }
@@ -1088,23 +1089,23 @@ mod tests {
 
     #[test]
     fn stop_child_after_start_failure_terminates_spawned_process() {
-        let mut child = Command::new("cmd")
-            .args(["/C", "ping -n 30 127.0.0.1 > nul"])
+        let (program, args): (&str, &[&str]) = if cfg!(windows) {
+            ("ping", &["-n", "30", "127.0.0.1"])
+        } else {
+            ("sleep", &["30"])
+        };
+        let mut child = Command::new(program)
+            .args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
             .expect("test child process should start");
 
-        let child_id = child.id();
+        assert!(child.try_wait().unwrap().is_none());
         let result: Result<(), String> = stop_child_after_start_failure(&mut child, "health failed".to_string());
 
         assert_eq!(result.unwrap_err(), "health failed");
-        let status = Command::new("tasklist")
-            .args(["/FI", &format!("PID eq {child_id}")])
-            .output()
-            .expect("tasklist should run");
-        let raw = String::from_utf8_lossy(&status.stdout);
-        assert!(!raw.contains(&child_id.to_string()));
+        assert!(child.try_wait().unwrap().is_some());
     }
 }

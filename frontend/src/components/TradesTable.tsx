@@ -24,7 +24,7 @@ function blockedReasonOf(trade: Trade): string | null {
  ``symbol-buy_date`` 比去重用的身份粗一档：同一天同一只股票的两笔（例如一笔
  被阻断、一笔成交）会撞 key，React 复用错位行。
  */
-function tradeIdentity(trade: Trade): string {
+export function tradeIdentity(trade: Trade): string {
   return `${trade.symbol}-${trade.buy_signal_date}-${trade.buy_date}`;
 }
 

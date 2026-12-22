@@ -939,11 +939,21 @@ def test_service_manager_defines_and_uses_packaged_sidecar_relative_helper():
     assert "resource_dir.join(packaged_service_relative_path())" in source
 
 
-def test_service_manager_resolves_release_cache_dir_from_d_drive_workspace_data_dir():
-    source = Path("src-tauri/src/service_manager.rs").read_text(encoding="utf-8")
+def test_service_manager_resolves_release_cache_dir_from_workspace_data_dir():
+    source = Path("src-tauri/src/service_manager.rs").read_text(encoding="utf-8").split("mod tests {")[0]
+    runtime = Path("src-tauri/src/python_runtime.rs").read_text(encoding="utf-8").split("mod tests {")[0]
 
-    assert 'join("运行产物").join("本地数据仓")' in source
+    assert "runtime_data_dir_from_root(root)" in source
+    assert 'join("运行产物").join("本地数据仓")' in runtime
     assert "app_local_data_dir()" not in source
+
+
+def test_macos_dev_config_uses_local_npm_and_no_windows_sidecar():
+    root = Path("src-tauri")
+    config = json.loads((root / "tauri.macos.conf.json").read_text(encoding="utf-8"))
+    assert config["build"]["beforeDevCommand"] == "npm run dev -- --strictPort"
+    assert config["bundle"]["resources"] == []
+    assert (root / config["bundle"]["icon"][0]).is_file()
 
 
 def test_release_manifests_use_one_version():

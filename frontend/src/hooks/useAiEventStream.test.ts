@@ -75,6 +75,24 @@ describe("useAiEventStream", () => {
     expect(onDataFresh).toHaveBeenCalledWith("news");
   });
 
+  it("ignores buffered events from the previous service after reconnecting", () => {
+    openAiEventStream.mockImplementation(() => new Promise(() => {}));
+    const onInsight = vi.fn();
+    const onDataFresh = vi.fn();
+    const { rerender } = renderHook(
+      (url) => useAiEventStream({ baseUrl: url, enabled: true, onInsight, onDataFresh }),
+      { initialProps: baseUrl }
+    );
+    const previous = openAiEventStream.mock.calls[0][1];
+    rerender("http://127.0.0.1:9001");
+    previous({ type: "insight", insight });
+    previous({ type: "data_fresh", module: "ai_news" });
+    expect(onInsight).not.toHaveBeenCalled();
+    expect(onDataFresh).not.toHaveBeenCalled();
+    openAiEventStream.mock.calls[1][1]({ type: "data_fresh", module: "ai_news" });
+    expect(onDataFresh).toHaveBeenCalledWith("ai_news");
+  });
+
   it("aborts the live connection and stops reconnecting on unmount", async () => {
     openAiEventStream.mockImplementation(
       (_url: string, _onEvent: unknown, options: { signal?: AbortSignal }) =>

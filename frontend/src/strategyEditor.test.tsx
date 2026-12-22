@@ -2,6 +2,7 @@ import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { App } from "./App";
+import * as report from "./reportHtml";
 
 const apiMocks = vi.hoisted(() => ({
   ensureDataService: vi.fn(),
@@ -31,6 +32,12 @@ vi.mock("./api", async (importOriginal) => ({
   ...(await importOriginal<Record<string, unknown>>()),
   ...apiMocks
 }));
+
+const streamHandlers = expect.objectContaining({
+  onPhase: expect.any(Function),
+  onProgress: expect.any(Function),
+  onTrade: expect.any(Function)
+});
 
 const demoResult = {
   metrics: {
@@ -403,7 +410,7 @@ describe("A 股回测工作台界面", () => {
       handlers.onPhase("校验参数");
       handlers.onPhase("读取本地数据");
       handlers.onTrade(demoResult.trades[0]);
-      handlers.onResult(demoResult);
+      handlers.onResult?.(demoResult);
       return demoResult;
     });
     apiMocks.runConfiguredBacktest.mockResolvedValue(demoResult);
@@ -416,6 +423,7 @@ describe("A 股回测工作台界面", () => {
     await openAdvancedMode(user);
 
     expect(screen.getByRole("heading", { name: "A股策略回测工作台" })).toBeInTheDocument();
+    expect(screen.getByText(/浏览器预览使用演示数据/)).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "检查更新" })).toBeInTheDocument();
     expect(screen.getByText(/当前版本/)).toBeInTheDocument();
     expect(screen.getByRole("heading", { name: "数据中心" })).toBeInTheDocument();
@@ -866,12 +874,7 @@ describe("A 股回测工作台界面", () => {
         ]
       }),
       expect.objectContaining({ initial_cash: 250000 }),
-      expect.objectContaining({
-        onPhase: expect.any(Function),
-        onProgress: expect.any(Function),
-        onTrade: expect.any(Function),
-        onResult: expect.any(Function)
-      })
+      streamHandlers
     );
     expect(apiMocks.runConfiguredBacktest).not.toHaveBeenCalled();
     expect(await screen.findByText("交易次数 1")).toBeInTheDocument();
@@ -993,12 +996,7 @@ describe("A 股回测工作台界面", () => {
         stock_pool: "custom",
         custom_symbols: ["600519", "000001"]
       }),
-      expect.objectContaining({
-        onPhase: expect.any(Function),
-        onProgress: expect.any(Function),
-        onTrade: expect.any(Function),
-        onResult: expect.any(Function)
-      })
+      streamHandlers
     );
   });
 
@@ -1085,21 +1083,40 @@ describe("A 股回测工作台界面", () => {
       "http://127.0.0.1:9010",
       expect.objectContaining({ name: "放量突破" }),
       expect.any(Object),
-      expect.objectContaining({
-        onPhase: expect.any(Function),
-        onProgress: expect.any(Function),
-        onTrade: expect.any(Function),
-        onResult: expect.any(Function)
-      })
+      streamHandlers
     );
+  });
+
+  it("exports the last completed run even after editing the strategy and starting capital", async () => {
+    const user = userEvent.setup();
+    const download = vi.spyOn(report, "downloadBacktestReport").mockImplementation(() => {});
+    render(<App />);
+    await screen.findByText("日线行情");
+    await user.click(await screen.findByRole("button", { name: "运行历史回测" }));
+    await screen.findByText("交易次数 1");
+    await user.clear(screen.getByLabelText("初始资金"));
+    await user.type(screen.getByLabelText("初始资金"), "250000");
+    await user.click(screen.getByRole("tab", { name: /AI 推荐/ }));
+    await user.click(await screen.findByRole("button", { name: "套用放量突破" }));
+    await user.click(screen.getByRole("button", { name: "导出回测报告" }));
+    expect(download.mock.calls[0][0]).toMatchObject({
+      result: demoResult, strategy: { name: "市场热度 + 市值量价筛选" }, settings: { initial_cash: 100000 }
+    });
+    await user.click(screen.getByRole("button", { name: "运行历史回测" }));
+    await user.click(await screen.findByRole("button", { name: "导出回测报告" }));
+    expect(download.mock.calls[1][0]).toMatchObject({
+      strategy: { name: "放量突破" }, settings: { initial_cash: 250000 }
+    });
   });
 
   it("shows run progress and updates the top summary cards from the result", async () => {
     const user = userEvent.setup();
     let resolveBacktest: (value: typeof demoResult) => void = () => {};
     apiMocks.runBacktestStreamWithDataService.mockImplementation(
-      () =>
+      (_url, _strategy, _settings, handlers) =>
         new Promise((resolve) => {
+          handlers.onPhase("校验参数");
+          handlers.onPhase("读取本地数据");
           resolveBacktest = (value) => resolve(value);
         })
     );
@@ -1118,6 +1135,105 @@ describe("A 股回测工作台界面", () => {
     expect(screen.getByText(/1 笔交易/)).toBeInTheDocument();
   });
 
+  it("keeps the last trade update in a batch on interruption and never advances a retry by elapsed time", async () => {
+    const user = userEvent.setup();
+    const trade = demoResult.trades[0];
+    let finish!: () => void;
+    apiMocks.runBacktestStreamWithDataService
+      .mockImplementationOnce(async (_url, _strategy, _settings, handlers) => {
+        handlers.onPhase("读取本地数据");
+        handlers.onTrade({ ...trade, sell_date: null, sell_price: null, pnl: null, pnl_pct: null });
+        handlers.onTrade(trade);
+        throw new Error("stream disconnected");
+      })
+      .mockImplementationOnce((_url, _strategy, _settings, handlers) => new Promise((resolve) => {
+        handlers.onPhase("校验参数");
+        finish = () => {
+          handlers.onPhase("计算指标与撮合交易");
+          handlers.onPhase("生成结果");
+          handlers.onResult?.(demoResult);
+          resolve(demoResult);
+        };
+      }));
+    render(<App />);
+    await screen.findByText("日线行情");
+    await user.click(await screen.findByRole("button", { name: "运行历史回测" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("回测运行失败");
+    expect(screen.getAllByText("AAA")).toHaveLength(1);
+    expect(screen.getByRole("row", { name: /AAA/ })).toHaveTextContent("2024-01-08@ 10.20");
+
+    await user.click(screen.getByRole("button", { name: "运行历史回测" }));
+    await act(() => vi.advanceTimersByTimeAsync(500));
+    const progress = screen.getByRole("status", { name: "回测运行进度" });
+    expect(progress.textContent).toBe("校验参数");
+    expect(screen.queryByText("AAA")).not.toBeInTheDocument();
+    await act(async () => finish());
+    expect(progress.textContent).toBe("校验参数计算指标与撮合交易生成结果");
+    expect(screen.getAllByText("AAA")).toHaveLength(1);
+  });
+
+  it("locks the run button while custom symbols are being validated", async () => {
+    const user = userEvent.setup();
+    let accept!: () => void;
+    render(<App />);
+    await screen.findByText("日线行情");
+    await user.selectOptions(screen.getByLabelText("股票池"), "custom");
+    await user.type(screen.getByLabelText("自选代码"), "SH600519,000001.SZ");
+    apiMocks.validateStockSymbols.mockImplementationOnce(() => new Promise((resolve) => {
+      accept = () => resolve({
+        ok: true, invalid_symbols: [], valid_symbols: ["600519", "000001"],
+        normalized_symbols: ["600519", "000001"], source: "local-warehouse"
+      });
+    }));
+    apiMocks.runBacktestStreamWithDataService.mockClear();
+    const run = screen.getByRole("button", { name: "运行历史回测" });
+    await user.click(run);
+    expect(run).toBeDisabled();
+    await user.click(run);
+    expect(apiMocks.runBacktestStreamWithDataService).not.toHaveBeenCalled();
+    await act(async () => accept());
+    expect(apiMocks.runBacktestStreamWithDataService).toHaveBeenCalledTimes(1);
+    expect(apiMocks.runBacktestStreamWithDataService.mock.calls[0][2].custom_symbols).toEqual(["600519", "000001"]);
+    expect(screen.getByLabelText("自选代码")).toHaveValue("SH600519,000001.SZ");
+    expect(run).toBeEnabled();
+  });
+
+  it("discards stale symbol checks and distinguishes a service failure from invalid symbols", async () => {
+    const user = userEvent.setup();
+    let finish!: () => void;
+    apiMocks.validateStockSymbols.mockImplementationOnce(() => new Promise((resolve) => {
+      finish = () => resolve({ ok: true, valid_symbols: ["600519"], invalid_symbols: [], normalized_symbols: ["600519"] });
+    })).mockRejectedValueOnce(new Error("offline"));
+    apiMocks.runBacktestStreamWithDataService.mockClear();
+    render(<App />);
+    await screen.findByText("日线行情");
+    await user.selectOptions(screen.getByLabelText("股票池"), "custom");
+    const input = screen.getByLabelText("自选代码");
+    await user.type(input, "600519");
+    await user.click(screen.getByRole("button", { name: "检查股票代码" }));
+    await user.clear(input);
+    await user.type(input, "000001");
+    await act(async () => finish());
+    expect(screen.queryByText(/自选代码已确认/)).not.toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "运行历史回测" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("暂时无法校验自选代码");
+    expect(screen.queryByText(/无效股票代码/)).not.toBeInTheDocument();
+    expect(apiMocks.runBacktestStreamWithDataService).not.toHaveBeenCalled();
+  });
+
+  it("finishes a non-streaming backtest without inventing intermediate phases", async () => {
+    const user = userEvent.setup();
+    apiMocks.ensureDataService.mockRejectedValueOnce(new Error("服务暂不可用"));
+    apiMocks.runConfiguredBacktest.mockClear();
+    render(<App />);
+    await user.click(await screen.findByRole("button", { name: "运行历史回测" }));
+    expect(apiMocks.runConfiguredBacktest).toHaveBeenCalledTimes(1);
+    expect(await screen.findByText("交易次数 1")).toBeInTheDocument();
+    expect(screen.getByText("回测完成，已生成收益曲线和交易明细。")).toBeInTheDocument();
+    expect(screen.queryByText("撮合交易")).not.toBeInTheDocument();
+    expect(screen.getAllByText("AAA")).toHaveLength(1);
+  });
+
   it("appends streamed trades before the final backtest result", async () => {
     const user = userEvent.setup();
     let emitTrade: (() => void) | null = null;
@@ -1128,7 +1244,7 @@ describe("A 股回测工作台界面", () => {
           handlers.onPhase("校验参数");
           emitTrade = () => handlers.onTrade(demoResult.trades[0]);
           finish = () => {
-            handlers.onResult(demoResult);
+            handlers.onResult?.(demoResult);
             resolve(demoResult);
           };
         })
@@ -1161,7 +1277,7 @@ describe("A 股回测工作台界面", () => {
           emitProgress = () => handlers.onProgress({ message: "扫描 2024-01-05：候选 2 只，持仓 1 只" });
           emitOpened = () => handlers.onTrade(openedTrade);
           finish = () => {
-            handlers.onResult(demoResult);
+            handlers.onResult?.(demoResult);
             resolve(demoResult);
           };
         })
@@ -1210,7 +1326,7 @@ describe("A 股回测工作台界面", () => {
           handlers.onPhase("校验参数");
           emitBlocked = () => handlers.onTrade(blockedTrade);
           finish = () => {
-            handlers.onResult({ ...demoResult, trades: [] });
+            handlers.onResult?.({ ...demoResult, trades: [] });
             resolve({ ...demoResult, trades: [] });
           };
         })
@@ -1264,12 +1380,7 @@ describe("A 股回测工作台界面", () => {
         position_sizing_mode: "fixed_ratio",
         position_size_pct: 0.2
       }),
-      expect.objectContaining({
-        onPhase: expect.any(Function),
-        onProgress: expect.any(Function),
-        onTrade: expect.any(Function),
-        onResult: expect.any(Function)
-      })
+      streamHandlers
     );
     expect(await screen.findByText("仓位")).toBeInTheDocument();
     expect(screen.getAllByText(/48\.00%/).length).toBeGreaterThanOrEqual(3);
@@ -1537,12 +1648,7 @@ describe("A 股回测工作台界面", () => {
         ])
       }),
       expect.any(Object),
-      expect.objectContaining({
-        onPhase: expect.any(Function),
-        onProgress: expect.any(Function),
-        onTrade: expect.any(Function),
-        onResult: expect.any(Function)
-      })
+      streamHandlers
     );
   });
 
@@ -1645,6 +1751,21 @@ describe("A 股回测工作台界面", () => {
     expect(screen.getByText(/可用范围 2024-01-02 至 2026-05-30/)).toBeInTheDocument();
   });
 
+  it("does not silently shrink a custom pool if validation drops a symbol", async () => {
+    const user = userEvent.setup();
+    apiMocks.runBacktestStreamWithDataService.mockClear();
+    apiMocks.validateStockSymbols.mockResolvedValueOnce({
+      ok: true, normalized_symbols: ["600519"], valid_symbols: ["600519"], invalid_symbols: [], source: "local-warehouse"
+    });
+    render(<App />);
+    await screen.findByText("日线行情");
+    await user.selectOptions(screen.getByLabelText("股票池"), "custom");
+    await user.type(screen.getByLabelText("自选代码"), "SH600519,SZ");
+    await user.click(screen.getByRole("button", { name: "运行历史回测" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("未能确认全部自选代码");
+    expect(apiMocks.runBacktestStreamWithDataService).not.toHaveBeenCalled();
+  });
+
   it("checks custom stock symbols before running and blocks unreal A-share codes", async () => {
     const user = userEvent.setup();
     apiMocks.runBacktestStreamWithDataService.mockClear();
@@ -1694,12 +1815,7 @@ describe("A 股回测工作台界面", () => {
         start_date: "2026-06-12",
         end_date: "2026-06-18"
       }),
-      expect.objectContaining({
-        onPhase: expect.any(Function),
-        onProgress: expect.any(Function),
-        onTrade: expect.any(Function),
-        onResult: expect.any(Function)
-      })
+      streamHandlers
     );
   });
 
@@ -1733,12 +1849,7 @@ describe("A 股回测工作台界面", () => {
         ])
       }),
       expect.any(Object),
-      expect.objectContaining({
-        onPhase: expect.any(Function),
-        onProgress: expect.any(Function),
-        onTrade: expect.any(Function),
-        onResult: expect.any(Function)
-      })
+      streamHandlers
     );
   });
 

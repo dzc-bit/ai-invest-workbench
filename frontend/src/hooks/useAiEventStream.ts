@@ -36,6 +36,7 @@ export function useAiEventStream({ baseUrl, enabled, onInsight, onDataFresh }: O
           await openAiEventStream(
             baseUrl,
             (event: AiEventStreamEvent) => {
+              if (cancelled) return;
               if (event.type === "insight" && event.insight) {
                 handlersRef.current.onInsight?.(event.insight);
               } else if (event.type === "data_fresh" && event.module) {

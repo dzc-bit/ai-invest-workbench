@@ -19,13 +19,15 @@
 
 ## 1. 工作区和 git
 
-真实业务根目录是：
+日常开发以 Apple Silicon Mac 为主。在当前克隆的真实仓库根目录执行命令，用 `git rev-parse --show-toplevel` 核对路径。Mac 调试使用 `src-tauri/tauri.macos.conf.json` 和仓库内的 `.venv/bin/python`，显式设置的 `ASTOCK_BACKTESTER_PYTHON` 优先。已有 `.astock-cache` 按原路径使用，新克隆默认使用 `运行产物/本地数据仓`。切勿自动迁移、清理或提交运行数据。
+
+Windows 发布机的真实业务根目录是：
 
 ```text
 D:\New project 6
 ```
 
-`C:\Users\大帝之资\Documents\New project 6` 是 Junction。所有命令、测试、构建、探针和 git 操作都必须在 `D:\New project 6` 执行。
+`C:\Users\大帝之资\Documents\New project 6` 是 Junction。该 Windows 机器上的命令、测试、构建、探针和 git 操作都必须在 `D:\New project 6` 执行。
 
 接手后先跑：
 
@@ -290,7 +292,11 @@ assert events[-1]["type"] == "result"
 
 ## 13. 验证命令
 
-常规：
+按改动范围选择验证，相关修改合批后再跑定向用例，避免重复执行。非必要不做全局测试。每轮记录实际验证范围，未验证的部分明确标出。
+
+Mac 的安装、工具链和启动步骤见 [README 开发环境](README.md#开发环境)。Mac 用 `npm`、激活的虚拟环境和原生 `cargo` 执行对应命令，可用 `python scripts/smoke-data-service.py --module` 在临时目录验证源码服务。Windows 打包、签名和安装验证仍在 Windows 发布机执行。
+
+Windows 常规命令：
 
 ```powershell
 python -m pytest tests -q
@@ -333,7 +339,7 @@ python -m pytest tests/test_ai_routes_v150.py tests/test_ai_service_http.py test
 python -m pytest tests/test_ai_units_v150.py tests/test_ai_overfit.py tests/test_ai_tools.py tests/test_architecture.py tests/test_scripts.py tests/test_sync_jobs.py -q
 ```
 
-本机是 Python 3.13.x，CI 跑声明范围的矩阵（`3.11` 与 `3.13`）：只在本机跑过 3.13 不能当作 3.11 也绿的证据，涉及版本差异的依赖（pandas/pyarrow 行为）以 CI 两个 job 为准。
+CI 跑声明范围的矩阵（`3.11` 与 `3.13`）。本机单个版本的测试不能替代整个矩阵，涉及版本差异的依赖（pandas/pyarrow 行为）以 CI 两个 job 为准。
 
 ## 14. 最终交付前检查
 
