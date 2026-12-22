@@ -60,7 +60,30 @@ pub fn backend_dir(root: &Path) -> PathBuf {
 }
 
 pub fn bundled_python_path(root: &Path) -> PathBuf {
-    root.join(".tools").join("python-3.11.9").join("python.exe")
+    if cfg!(target_os = "macos") {
+        root.join(".venv/bin/python")
+    } else {
+        root.join(".tools").join("python-3.11.9").join("python.exe")
+    }
+}
+
+pub fn runtime_data_dir_from_root(root: &Path) -> PathBuf {
+    root.join("运行产物").join("本地数据仓")
+}
+
+// Rust 的服务锁、Python 服务与回测 CLI 必须指向同一目录。新仓库没有缓存别名，
+// AI 配置又写在缓存的父目录，所以不能直接在仓库根创建 .astock-cache。
+pub fn debug_cache_dir(root: &Path, cache_dir: &str) -> PathBuf {
+    if cache_dir.is_empty() {
+        return PathBuf::new(); // CLI 以空路径表示不使用本地缓存。
+    }
+    let path = root.join(cache_dir);
+    if cache_dir == ".astock-cache"
+        && path.symlink_metadata().is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+    {
+        return runtime_data_dir_from_root(root);
+    }
+    path
 }
 
 pub fn python_command() -> Result<Command, String> {
@@ -120,10 +143,32 @@ mod tests {
         let root = unique_temp_dir("bundled-python");
 
         assert_eq!(backend_dir(&root), root.join("backend"));
-        assert_eq!(
-            bundled_python_path(&root),
+        let expected = if cfg!(target_os = "macos") {
+            root.join(".venv/bin/python")
+        } else {
             root.join(".tools").join("python-3.11.9").join("python.exe")
-        );
+        };
+        assert_eq!(bundled_python_path(&root), expected);
+    }
+
+    #[test]
+    fn debug_cache_keeps_existing_paths_and_isolates_a_fresh_checkout() {
+        let root = unique_temp_dir("debug cache");
+        let alias = root.join(".astock-cache");
+        let warehouse = root.join("运行产物").join("本地数据仓");
+        fs::create_dir_all(&root).unwrap();
+        let fresh = super::debug_cache_dir(&root, ".astock-cache");
+        let custom = super::debug_cache_dir(&root, "custom");
+        let absolute = super::debug_cache_dir(&root, warehouse.to_str().unwrap());
+        fs::create_dir(&alias).unwrap();
+        let existing = super::debug_cache_dir(&root, ".astock-cache");
+        fs::remove_dir_all(&root).unwrap();
+
+        assert_eq!(fresh, warehouse);
+        assert_eq!(custom, root.join("custom"));
+        assert_eq!(absolute, warehouse);
+        assert_eq!(existing, alias);
+        assert!(super::debug_cache_dir(&root, "").as_os_str().is_empty());
     }
 
     #[test]

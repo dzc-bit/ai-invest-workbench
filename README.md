@@ -52,14 +52,17 @@
 
 ## 质量门禁
 
-CI（`.github/workflows/ci.yml`，windows-latest）在 push/PR 时运行三组检查：pytest + ruff、eslint + tsc + vitest、cargo test。本地等价命令：
+Windows CI 在推送到 `master` 或发起 PR 时检查后端、前端、桌面端和数据服务打包。日常开发按改动范围合并验证，按需选用以下命令。命令在仓库根目录执行，Python 使用已激活的虚拟环境。
 
 ```powershell
 python -m ruff check backend tests scripts
+python -m pytest tests -q
 npm run lint
 npm run typecheck
 npm run test:coverage
-cargo test --manifest-path src-tauri/Cargo.toml
+npm run build
+cargo test --locked --manifest-path src-tauri/Cargo.toml
+git diff --check
 ```
 
 覆盖率（pytest-cov + vitest v8）当前只出报告不设阈值。
@@ -87,40 +90,45 @@ cargo test --manifest-path src-tauri/Cargo.toml
 
 ## 开发环境
 
-建议环境：
+使用 Node.js 20+、Python 3.11–3.13 和 Rust stable。浏览器预览运行 `npm run dev`，使用演示数据。联调真实本地服务请启动 Tauri。
 
-- Node.js 20+
-- Python 3.11+
-- Rust stable toolchain
-- Windows 桌面构建需要 Tauri 支持的 MSVC 构建工具
+### Apple Silicon Mac
 
-安装依赖：
+安装 Xcode 命令行工具、原生 Node.js、Rust 和 uv 后，首次在仓库根目录执行下列命令。已有虚拟环境时直接复用。
 
-```powershell
-npm install
-python -m pip install -e .
+```sh
+npm ci
+uv venv --python 3.12 .venv
+uv pip install --python .venv/bin/python -e '.[dev]'
 ```
 
-常用命令：
+每次打开新终端后，在仓库根目录启动桌面开发版。若 Rust 安装在项目内，以下设置仅对当前终端生效。
 
-```powershell
-npm run test:ui -- --run
-npm run lint
-npm run typecheck
-npm run build
-npm run build:data-service
-python -m pytest tests -q
-python -m ruff check backend tests scripts
-cargo test --manifest-path src-tauri/Cargo.toml
-```
-
-开发模式：
-
-```powershell
+```sh
+source .venv/bin/activate
+if [ -x .tools/cargo-home/bin/cargo ]; then
+  export CARGO_HOME="$PWD/.tools/cargo-home"
+  export RUSTUP_HOME="$PWD/.tools/rustup-home"
+  export PATH="$CARGO_HOME/bin:$PATH"
+fi
 npm run tauri -- dev
 ```
 
-生产构建：
+开发服务器固定在 `127.0.0.1:1420`。桌面端优先使用显式指定的 `ASTOCK_BACKTESTER_PYTHON`，默认查找 `.venv/bin/python`。Mac 调试沿用已有的 `.astock-cache`，新克隆默认使用仓库下的 `运行产物/本地数据仓`。旧机器的数据仓、策略、AI 配置和对话不会随 Git 克隆迁移。
+
+仅验证 Python 本地服务时，运行 `python scripts/smoke-data-service.py --module`。该检查使用临时缓存和本机回环地址。
+
+### Windows 开发与发布
+
+使用项目内固定的 Node、Python、Rust 和 MSVC 工具链，在准备好的开发环境中执行以下命令。
+
+```powershell
+npm ci
+python -m pip install -e ".[dev]"
+npm run tauri -- dev
+```
+
+Windows 生产构建沿用原有 PowerShell、NSIS 和签名流程。按 `AGENTS.md` §12 完成依赖锁定和发布准备后执行。
 
 ```powershell
 npm run tauri -- build --ci

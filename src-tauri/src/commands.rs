@@ -11,7 +11,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, State};
 
-use crate::python_runtime::{backend_dir, project_root, python_command};
+use crate::python_runtime::{backend_dir, debug_cache_dir, project_root, python_command, runtime_data_dir_from_root};
 use crate::service_manager::{DataServiceManager, DataServiceStatus};
 
 #[derive(serde::Serialize)]
@@ -34,10 +34,6 @@ fn saved_strategies_path_from_root(root: &Path) -> PathBuf {
     root.join("运行产物")
         .join("策略配置")
         .join("saved-strategies.json")
-}
-
-fn runtime_data_dir_from_root(root: &Path) -> PathBuf {
-    root.join("运行产物").join("本地数据仓")
 }
 
 fn cache_alias_from_root(root: &Path) -> PathBuf {
@@ -454,8 +450,13 @@ pub fn ensure_data_service(
 const BACKEND_COMMAND_TIMEOUT_SECS: u64 = 300;
 
 #[tauri::command]
-pub fn backend_command(payload: Value) -> Result<Value, String> {
+pub fn backend_command(mut payload: Value) -> Result<Value, String> {
     let root = project_root()?;
+    if cfg!(all(debug_assertions, target_os = "macos")) {
+        if let Some(Value::String(cache_dir)) = payload.get_mut("cache_dir") {
+            *cache_dir = debug_cache_dir(&root, cache_dir).to_string_lossy().into_owned();
+        }
+    }
     let backend_path = backend_dir(&root);
     let mut command = python_command()?;
     let mut child = command
@@ -716,10 +717,10 @@ mod tests {
             .expect("workspace diagnostics should be built");
 
         assert_eq!(diagnostics.project_root, root.to_string_lossy());
-        assert!(diagnostics.runtime_data_dir.ends_with(r"运行产物\本地数据仓"));
+        assert_eq!(diagnostics.runtime_data_dir, runtime_data_dir.to_string_lossy());
         assert!(diagnostics.runtime_data_dir_exists);
         assert!(diagnostics.cache_alias.ends_with(".astock-cache"));
-        assert!(diagnostics.saved_strategies_path.ends_with(r"运行产物\策略配置\saved-strategies.json"));
+        assert_eq!(diagnostics.saved_strategies_path, strategy_dir.join("saved-strategies.json").to_string_lossy());
         assert!(diagnostics.warnings.is_empty());
 
         fs::remove_dir_all(root).expect("temp workspace tree should be removed");
